@@ -1,0 +1,15 @@
+{
+  "config_version": 1,
+  "experiment_name": "tabular-baseline-v1",
+  "algorithm": "tabular_q",
+  "observation_mode": "normal",
+  "seed_start": 0,
+  "policy_seed": 0,
+  "episodes": 20,
+  "max_steps": 128,
+  "learning_rate": 0.2,
+  "discount": 0.95,
+  "epsilon_start": 0.2,
+  "epsilon_end": 0.05,
+  "epsilon_decay_steps": 1000
+}

@@ -1,4 +1,11 @@
-from embodied_ai.learning import TabularQConfig, TabularQPolicy, checkpoint_fingerprint, evaluate_tabular_partitions, evaluate_tabular_q, train_tabular_q
+from embodied_ai.learning import (
+    TabularQConfig,
+    TabularQPolicy,
+    checkpoint_fingerprint,
+    evaluate_tabular_partitions,
+    evaluate_tabular_q,
+    train_tabular_q,
+)
 from embodied_ai.schemas import ActionRequest
 
 

@@ -33,9 +33,10 @@
         "min_height": { "type": "integer", "minimum": 5 },
         "max_height": { "type": "integer", "minimum": 5 },
         "max_attempts": { "type": "integer", "minimum": 1 },
-        "min_rooms": { "type": "integer", "minimum": 2, "maximum": 3 },
-        "max_rooms": { "type": "integer", "minimum": 2, "maximum": 3 },
-        "hazard_kinds": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["electrical", "fire", "toxic_gas"] } }
+        "min_rooms": { "type": "integer", "minimum": 2, "maximum": 5 },
+        "max_rooms": { "type": "integer", "minimum": 2, "maximum": 5 },
+        "hazard_kinds": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["electrical", "fire", "toxic_gas"] } },
+        "multi_key_chain": { "type": "boolean", "default": false }
       },
       "required": ["generator_version", "min_width", "max_width", "min_height", "max_height", "max_attempts", "min_rooms", "max_rooms", "hazard_kinds"]
     },
@@ -47,7 +48,8 @@
         "spawn_valid": { "type": "boolean" },
         "required_key_reachable": { "type": "boolean" },
         "exit_reachable": { "type": "boolean" },
-        "solvable": { "type": "boolean" }
+        "solvable": { "type": "boolean" },
+        "optimal_steps": { "type": ["integer", "null"], "minimum": 1 }
       },
       "required": ["geometry_valid", "spawn_valid", "required_key_reachable", "exit_reachable", "solvable"]
     }

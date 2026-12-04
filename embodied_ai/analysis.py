@@ -1,12 +1,14 @@
 """Local, deterministic trajectory quality checks and compact research summaries."""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
+from itertools import pairwise
+from pathlib import Path
 from statistics import fmean
 from typing import Any
-import json
-import hashlib
-from pathlib import Path
+
 from .schemas import ActionRequest, validate_trajectory_record
 
 
@@ -25,9 +27,10 @@ def validate_trajectory(records: list[dict[str, Any]]) -> None:
     run_ids = {record.get("run_id") for record in records}
     if len(run_ids) != 1 or None in run_ids:
         raise TrajectoryValidationError("Trajectory must contain one non-empty run_id.")
-    steps = [record.get("step") for record in records]
-    if any(type(step) is not int or step < 1 for step in steps):
+    raw_steps = [record.get("step") for record in records]
+    if any(type(step) is not int or step < 1 for step in raw_steps):
         raise TrajectoryValidationError("Each record needs a positive integer step.")
+    steps: list[int] = [int(step) for step in raw_steps]  # type: ignore[arg-type]
     if steps != list(range(steps[0], steps[0] + len(records))):
         raise TrajectoryValidationError("Trajectory steps must be contiguous.")
     if any(not isinstance(record.get("chosen_action"), dict) for record in records):
@@ -113,7 +116,7 @@ def verify_replay(replay: dict[str, Any]) -> dict[str, Any]:
     steps=[frame.get("step") for frame in timeline]
     if any(type(step) is not int or step < 0 for step in steps) or steps[0] != 0:
         raise TrajectoryValidationError("Replay steps must be non-negative integers starting at zero.")
-    for index, (before, after) in enumerate(zip(steps, steps[1:]), 1):
+    for index, (before, after) in enumerate(pairwise(steps), 1):
         # An external interruption records a terminal snapshot without advancing simulation time.
         interrupted = after == before and index == len(steps) - 1 and timeline[index].get("done") is True and timeline[index - 1].get("done") is not True
         if after != before + 1 and not interrupted:
@@ -132,7 +135,7 @@ def verify_replay(replay: dict[str, Any]) -> dict[str, Any]:
             ActionRequest.model_validate(action)
         except ValueError as error:
             raise TrajectoryValidationError(f"Replay contains an invalid action: {error}") from error
-    for frame, observation in zip(timeline, observations):
+    for frame, observation in zip(timeline, observations, strict=True):
         if "step" in observation and observation["step"] != frame["step"]:
             raise TrajectoryValidationError("Replay observation step does not match its frame.")
         if "run_id" in observation and observation["run_id"] != snapshot["run_id"]:

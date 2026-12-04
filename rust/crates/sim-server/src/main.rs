@@ -762,7 +762,7 @@ async fn restore_replay(
         configured,
         saved.seed,
         saved.observation_mode,
-        saved.reward_config,
+        saved.reward_config.clone(),
     )
     .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
     let mut history = vec![env.snapshot()];
@@ -801,7 +801,7 @@ async fn restore_replay(
     let observation = env.observe();
     let record = RunRecord {
         env,
-        world_manifest: generated_manifest,
+        world_manifest: generated_manifest.clone(),
         paused: false,
         history,
         observations,

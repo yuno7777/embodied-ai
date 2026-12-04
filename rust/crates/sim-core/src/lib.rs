@@ -22,6 +22,10 @@ pub enum ObservationMode {
     Oracle,
     /// Local symbolic perception with deterministic cell dropout.
     Noisy,
+    /// Forward 90-degree directional cone aligned with agent facing plus immediate adjacency.
+    DirectionalFov,
+    /// 1-step delayed sensor payload simulating real-world perception pipeline latency.
+    Delayed,
 }
 
 #[derive(Debug, Error)]
@@ -621,6 +625,8 @@ pub struct RewardConfig {
     pub invalid_action_penalty: i32,
     pub terminal_success: i32,
     pub terminal_failure: i32,
+    #[serde(default)]
+    pub distance_shaping_weight: i32,
 }
 impl Default for RewardConfig {
     fn default() -> Self {
@@ -630,6 +636,7 @@ impl Default for RewardConfig {
             invalid_action_penalty: -2,
             terminal_success: 100,
             terminal_failure: -100,
+            distance_shaping_weight: 0,
         }
     }
 }
@@ -683,6 +690,7 @@ pub struct Environment {
     action_types: BTreeSet<String>,
     last_action_type: Option<String>,
     repeated_actions: u32,
+    delayed_sensor_frame: Option<(AgentObservation, Vec<VisibleCell>, Vec<String>)>,
 }
 impl Environment {
     pub fn new(scenario: Scenario, seed: u64) -> Result<Self, SimError> {
@@ -751,6 +759,7 @@ impl Environment {
             action_types: BTreeSet::new(),
             last_action_type: None,
             repeated_actions: 0,
+            delayed_sensor_frame: None,
         };
         environment.record_visible_discoveries(&mut vec![]);
         Ok(environment)
@@ -925,7 +934,7 @@ impl Environment {
         messages
     }
 
-    pub fn observe(&self) -> Observation {
+    fn build_live_sensor_frame(&self) -> (AgentObservation, Vec<VisibleCell>, Vec<String>) {
         let flashlight_bonus = self
             .scenario
             .items
@@ -936,9 +945,10 @@ impl Environment {
             .unwrap_or(0);
         let r = match self.observation_mode {
             ObservationMode::Minimal => 1,
-            ObservationMode::Normal => self.scenario.vision_radius,
+            ObservationMode::Normal | ObservationMode::Delayed => self.scenario.vision_radius,
             ObservationMode::Rich => self.scenario.vision_radius + 1,
             ObservationMode::Noisy => self.scenario.vision_radius,
+            ObservationMode::DirectionalFov => self.scenario.vision_radius + 1,
             ObservationMode::Oracle => 0,
         } + flashlight_bonus;
         let mut cells = vec![];
@@ -950,6 +960,20 @@ impl Environment {
         for (p, _) in positions {
             if self.observation_mode == ObservationMode::Noisy && !self.noisy_cell_is_visible(p) {
                 continue;
+            }
+            if self.observation_mode == ObservationMode::DirectionalFov {
+                let dx = p.x - self.agent.position.x;
+                let dy = p.y - self.agent.position.y;
+                let adjacent = dx.abs() + dy.abs() <= 1;
+                let in_cone = match self.agent.facing {
+                    Direction::North => dy < 0 && dx.abs() <= -dy,
+                    Direction::South => dy > 0 && dx.abs() <= dy,
+                    Direction::East => dx > 0 && dy.abs() <= dx,
+                    Direction::West => dx < 0 && dy.abs() <= -dx,
+                };
+                if !adjacent && !in_cone {
+                    continue;
+                }
             }
             let mut entities = vec![];
             if let Some(d) = self.at_door(p) {
@@ -1039,24 +1063,37 @@ impl Environment {
                 entities,
             });
         }
+        let agent_obs = AgentObservation {
+            facing: self.agent.facing,
+            health: self.agent.health,
+            energy: self.agent.energy,
+            hydration: self.agent.hydration,
+            inventory: self.agent.inventory.clone(),
+            max_inventory: self.agent.max_inventory,
+            max_inventory_weight: self.agent.max_inventory_weight,
+            status_effects: self.agent.status_effects.clone(),
+        };
+        (agent_obs, cells, self.recent_perceived_events())
+    }
+
+    pub fn observe(&self) -> Observation {
+        let (agent, visible_cells, recent_events) =
+            if self.observation_mode == ObservationMode::Delayed {
+                self.delayed_sensor_frame
+                    .clone()
+                    .unwrap_or_else(|| self.build_live_sensor_frame())
+            } else {
+                self.build_live_sensor_frame()
+            };
         Observation {
             protocol_version: PROTOCOL_VERSION,
             run_id: self.run_id,
             step: self.step,
             observation_mode: self.observation_mode,
-            agent: AgentObservation {
-                facing: self.agent.facing,
-                health: self.agent.health,
-                energy: self.agent.energy,
-                hydration: self.agent.hydration,
-                inventory: self.agent.inventory.clone(),
-                max_inventory: self.agent.max_inventory,
-                max_inventory_weight: self.agent.max_inventory_weight,
-                status_effects: self.agent.status_effects.clone(),
-            },
+            agent,
             goal: self.scenario.goal.clone(),
-            visible_cells: cells,
-            recent_events: self.recent_perceived_events(),
+            visible_cells,
+            recent_events,
             perception_note: match self.observation_mode {
                 ObservationMode::Rich => {
                     Some("Extended local survey is enabled for this run.".into())
@@ -1067,6 +1104,12 @@ impl Environment {
                 ),
                 ObservationMode::Noisy => {
                     Some("Local symbolic survey includes deterministic 20% cell dropout.".into())
+                }
+                ObservationMode::DirectionalFov => {
+                    Some("Directional forward field-of-view cone is enabled.".into())
+                }
+                ObservationMode::Delayed => {
+                    Some("1-step delayed sensor pipeline is enabled.".into())
                 }
                 ObservationMode::Minimal | ObservationMode::Normal => None,
             },
@@ -1183,6 +1226,98 @@ impl Environment {
         self.terminal_reason = Some(reason.into());
         self.event("RunInterrupted", message)
     }
+    fn goal_distance_potential(&self) -> Option<i32> {
+        if let Some(locked_door) = self
+            .scenario
+            .doors
+            .iter()
+            .find(|door| !door.is_exit && door.locked)
+        {
+            if let Some(key_id) = locked_door.key_id.as_deref()
+                && !self.agent.inventory.iter().any(|held| held == key_id)
+            {
+                let key_pos = self
+                    .scenario
+                    .items
+                    .iter()
+                    .find(|item| item.id == key_id)
+                    .map(|item| item.position)?;
+                let dist = generator::shortest_distance(
+                    &self.scenario,
+                    self.agent.position,
+                    key_pos,
+                    false,
+                )?;
+                return Some(-(dist as i32));
+            }
+            let adj = [
+                Pos {
+                    x: locked_door.position.x,
+                    y: locked_door.position.y - 1,
+                },
+                Pos {
+                    x: locked_door.position.x,
+                    y: locked_door.position.y + 1,
+                },
+                Pos {
+                    x: locked_door.position.x - 1,
+                    y: locked_door.position.y,
+                },
+                Pos {
+                    x: locked_door.position.x + 1,
+                    y: locked_door.position.y,
+                },
+            ];
+            let dist = adj
+                .into_iter()
+                .filter_map(|p| {
+                    generator::shortest_distance(&self.scenario, self.agent.position, p, false)
+                })
+                .min()?;
+            return Some(-(dist as i32));
+        }
+        let exit = self.scenario.doors.iter().find(|door| door.is_exit)?;
+        let needs_key = exit
+            .key_id
+            .as_ref()
+            .is_some_and(|key_id| !self.agent.inventory.contains(key_id));
+        let dist = if needs_key {
+            let key_id = exit.key_id.as_deref()?;
+            let key_pos = self
+                .scenario
+                .items
+                .iter()
+                .find(|item| item.id == key_id)
+                .map(|item| item.position)?;
+            generator::shortest_distance(&self.scenario, self.agent.position, key_pos, false)?
+        } else {
+            let adj = [
+                Pos {
+                    x: exit.position.x,
+                    y: exit.position.y - 1,
+                },
+                Pos {
+                    x: exit.position.x,
+                    y: exit.position.y + 1,
+                },
+                Pos {
+                    x: exit.position.x - 1,
+                    y: exit.position.y,
+                },
+                Pos {
+                    x: exit.position.x + 1,
+                    y: exit.position.y,
+                },
+            ];
+            adj.into_iter()
+                .filter_map(|p| {
+                    generator::shortest_distance(&self.scenario, self.agent.position, p, false)
+                })
+                .min()?
+        };
+        Some(-(dist as i32))
+    }
+
     pub fn step(&mut self, action: Action) -> StepResult {
         let mut out = vec![];
         if self.done {
@@ -1220,6 +1355,14 @@ impl Environment {
         self.action_types.insert(action_kind.into());
         let invalid_before = self.invalid;
         let hazard_damage_before = self.hazard_damage;
+        if self.observation_mode == ObservationMode::Delayed {
+            self.delayed_sensor_frame = Some(self.build_live_sensor_frame());
+        }
+        let shaping_before = if self.reward_config.distance_shaping_weight > 0 {
+            self.goal_distance_potential()
+        } else {
+            None
+        };
         let action_energy_cost = match &action {
             Action::Move { .. } => 2,
             Action::Talk { .. } | Action::Give { .. } => 2,
@@ -1451,10 +1594,82 @@ impl Environment {
                     .position(|item| item == &item_id)
                 {
                     self.agent.inventory.remove(index);
-                    let npc = self.scenario.npc.as_mut().unwrap();
-                    npc.inventory.push(item_id.clone());
-                    npc.trust = (npc.trust + 10).min(100);
+                    let (npc_pos, npc_trust, traded_item) = {
+                        let npc = self.scenario.npc.as_mut().unwrap();
+                        npc.trust = (npc.trust + 10).min(100);
+                        let trade = if npc.trust >= 10 {
+                            npc.inventory
+                                .iter()
+                                .position(|held| held != &item_id)
+                                .map(|pos| npc.inventory.remove(pos))
+                        } else {
+                            None
+                        };
+                        npc.inventory.push(item_id.clone());
+                        (npc.position, npc.trust, trade)
+                    };
                     out.push(self.event("ItemGiven", format!("Gave {item_id} to {target_id}.")));
+                    if let Some(trade_id) = traded_item {
+                        let trade_weight = self
+                            .scenario
+                            .items
+                            .iter()
+                            .find(|item| item.id == trade_id)
+                            .map(|item| item.weight)
+                            .unwrap_or(1);
+                        if self.agent.inventory.len() < self.agent.max_inventory
+                            && self.carried_weight().saturating_add(trade_weight)
+                                <= self.agent.max_inventory_weight
+                        {
+                            if self.rewarded_progress.insert(format!("item:{trade_id}")) {
+                                self.useful_items += 1;
+                                self.milestones
+                                    .insert(format!("item:{trade_id}"), self.step);
+                            }
+                            self.agent.inventory.push(trade_id.clone());
+                            out.push(self.event(
+                                "NpcTradedItem",
+                                format!("NPC traded {trade_id} in return."),
+                            ));
+                        } else {
+                            if let Some(item) = self
+                                .scenario
+                                .items
+                                .iter_mut()
+                                .find(|item| item.id == trade_id)
+                            {
+                                item.position = self.agent.position;
+                            }
+                            out.push(self.event(
+                                "NpcTradedItem",
+                                format!("NPC traded {trade_id} in return."),
+                            ));
+                        }
+                    }
+                    if npc_trust >= 10
+                        && let Some(key_pos) = self
+                            .scenario
+                            .doors
+                            .iter()
+                            .find(|d| d.is_exit)
+                            .and_then(|d| d.key_id.as_deref())
+                            .and_then(|kid| self.scenario.items.iter().find(|i| i.id == kid))
+                            .map(|i| i.position)
+                    {
+                        let dx = key_pos.x - npc_pos.x;
+                        let dy = key_pos.y - npc_pos.y;
+                        let bearing = if dx.abs() >= dy.abs() {
+                            if dx >= 0 { "east" } else { "west" }
+                        } else if dy >= 0 {
+                            "south"
+                        } else {
+                            "north"
+                        };
+                        out.push(self.event(
+                            "NpcSpoke",
+                            format!("Thanks! Rumor says the exit key lies to the {bearing}."),
+                        ));
+                    }
                 } else {
                     self.invalid("give:item".into(), "That item is not carried.", &mut out);
                 }
@@ -1649,6 +1864,16 @@ impl Environment {
             out.push(self.event("RunTimedOut", "Simulation time limit reached."));
         }
         self.record_visible_discoveries(&mut out);
+        let shaping_bonus = if self.reward_config.distance_shaping_weight > 0 {
+            match (shaping_before, self.goal_distance_potential()) {
+                (Some(before), Some(after)) => {
+                    (after - before) * self.reward_config.distance_shaping_weight
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
         let reward_breakdown = RewardBreakdown {
             baseline: self.reward_config.baseline_per_step,
             progress: self
@@ -1656,7 +1881,8 @@ impl Environment {
                 .iter()
                 .filter(|key| self.milestones.get(*key) == Some(&self.step))
                 .count() as i32
-                * self.reward_config.discovery_bonus,
+                * self.reward_config.discovery_bonus
+                + shaping_bonus,
             invalid_action_penalty: (self.invalid - invalid_before) as i32
                 * self.reward_config.invalid_action_penalty,
             hazard_penalty: -(self.hazard_damage - hazard_damage_before),
@@ -2532,6 +2758,7 @@ mod tests {
             invalid_action_penalty: -7,
             terminal_success: 50,
             terminal_failure: -25,
+            ..RewardConfig::default()
         };
         let mut environment =
             Environment::new_with_reward_config(s(), 22, ObservationMode::Normal, config).unwrap();
@@ -2735,6 +2962,162 @@ mod tests {
         assert!(
             matches!(invalid_route.validate(), Err(SimError::Scenario(message)) if message.contains("routes require"))
         );
+    }
+
+    #[test]
+    fn delayed_observation_mode_lags_sensory_frame_by_one_step() {
+        let mut env =
+            Environment::new_with_observation_mode(s(), 42, ObservationMode::Delayed).unwrap();
+        let obs0 = env.observe();
+        assert_eq!(obs0.step, 0);
+        assert_eq!(obs0.agent.energy, 100);
+        let step1 = env.step(Action::Move {
+            direction: Direction::East,
+        });
+        assert_eq!(step1.observation.step, 1);
+        assert_eq!(step1.observation.agent.energy, 100);
+        assert!(step1.observation.perception_note.is_some());
+        let step2 = env.step(Action::Wait);
+        assert_eq!(step2.observation.step, 2);
+        assert!(step2.observation.agent.energy < 100);
+    }
+
+    #[test]
+    fn giving_item_to_npc_grants_trust_gated_key_bearing_hint() {
+        let mut scenario = s();
+        scenario.npc = Some(Npc {
+            id: "caretaker".into(),
+            position: Pos { x: 1, y: 2 },
+            hint: "base hint".into(),
+            disposition: "neutral".into(),
+            trust: 0,
+            dialogue: vec![],
+            patrol: vec![],
+            inventory: vec![],
+        });
+        scenario.items.push(Item {
+            id: "ration".into(),
+            name: "Ration".into(),
+            kind: "food".into(),
+            position: Pos { x: 1, y: 2 },
+            energy: 10,
+            hydration: 0,
+            health: 0,
+            consumable: true,
+            weight: 1,
+            vision_bonus: 0,
+            cures_status_effects: vec![],
+        });
+        let mut env = Environment::new(scenario, 7).unwrap();
+        let _ = env.step(Action::Pickup {
+            item_id: Some("ration".into()),
+        });
+        let given = env.step(Action::Give {
+            target_id: "caretaker".into(),
+            item_id: "ration".into(),
+        });
+        assert!(given.events.iter().any(|e| e.kind == "ItemGiven"));
+        assert!(
+            given
+                .events
+                .iter()
+                .any(|e| e.kind == "NpcSpoke" && e.message.contains("east"))
+        );
+    }
+    #[test]
+    fn giving_item_to_npc_trades_held_item_when_trust_is_sufficient() {
+        let mut scenario = s();
+        scenario.items.push(Item {
+            id: "ration".into(),
+            name: "Ration".into(),
+            kind: "food".into(),
+            position: Pos { x: 1, y: 2 },
+            energy: 10,
+            hydration: 0,
+            health: 0,
+            consumable: true,
+            weight: 1,
+            vision_bonus: 0,
+            cures_status_effects: vec![],
+        });
+        scenario.items.push(Item {
+            id: "medkit".into(),
+            name: "Medkit".into(),
+            kind: "medical".into(),
+            position: Pos { x: 2, y: 2 },
+            energy: 0,
+            hydration: 0,
+            health: 25,
+            consumable: true,
+            weight: 2,
+            vision_bonus: 0,
+            cures_status_effects: vec![],
+        });
+        scenario.npc = Some(Npc {
+            id: "quartermaster".into(),
+            position: Pos { x: 1, y: 2 },
+            hint: "base hint".into(),
+            disposition: "neutral".into(),
+            trust: 0,
+            dialogue: vec![],
+            patrol: vec![],
+            inventory: vec!["medkit".into()],
+        });
+
+        // Trust reaches 10 -> NPC trades medkit directly into agent inventory.
+        let mut env = Environment::new(scenario.clone(), 7).unwrap();
+        env.step(Action::Pickup {
+            item_id: Some("ration".into()),
+        });
+        let traded = env.step(Action::Give {
+            target_id: "quartermaster".into(),
+            item_id: "ration".into(),
+        });
+        assert!(traded.events.iter().any(|e| e.kind == "NpcTradedItem"));
+        assert!(env.agent.inventory.contains(&"medkit".into()));
+        assert!(!env.agent.inventory.contains(&"ration".into()));
+        assert!(
+            env.scenario
+                .npc
+                .as_ref()
+                .unwrap()
+                .inventory
+                .contains(&"ration".into())
+        );
+
+        // Low starting trust (-20 + 10 = -10 < 10) -> no trade yet.
+        let mut low_trust_scenario = scenario.clone();
+        low_trust_scenario.npc.as_mut().unwrap().trust = -20;
+        let mut low_env = Environment::new(low_trust_scenario, 7).unwrap();
+        low_env.step(Action::Pickup {
+            item_id: Some("ration".into()),
+        });
+        let no_trade = low_env.step(Action::Give {
+            target_id: "quartermaster".into(),
+            item_id: "ration".into(),
+        });
+        assert!(!no_trade.events.iter().any(|e| e.kind == "NpcTradedItem"));
+        assert!(!low_env.agent.inventory.contains(&"medkit".into()));
+
+        // Weight overflow -> NPC drops traded item at agent's position.
+        let mut heavy_env = Environment::new(scenario, 7).unwrap();
+        heavy_env.agent.max_inventory_weight = 1;
+        heavy_env.step(Action::Pickup {
+            item_id: Some("ration".into()),
+        });
+        let overflow = heavy_env.step(Action::Give {
+            target_id: "quartermaster".into(),
+            item_id: "ration".into(),
+        });
+        assert!(overflow.events.iter().any(|e| e.kind == "NpcTradedItem"));
+        assert!(!heavy_env.agent.inventory.contains(&"medkit".into()));
+        let dropped_medkit = heavy_env
+            .scenario
+            .items
+            .iter()
+            .find(|item| item.id == "medkit")
+            .unwrap();
+        assert_eq!(dropped_medkit.position, heavy_env.agent.position);
     }
     proptest! {
         #[test]

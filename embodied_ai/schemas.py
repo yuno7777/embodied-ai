@@ -1,11 +1,13 @@
 """Canonical versioned wire schemas used by providers, exports, and the UI boundary."""
 from __future__ import annotations
+
 import math
-from typing import Literal
+from typing import Final, Literal
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-PROTOCOL_VERSION = 1
-DATASET_SCHEMA_VERSION = 1
+PROTOCOL_VERSION: Final = 1
+DATASET_SCHEMA_VERSION: Final = 1
 
 class Position(BaseModel): x: int; y: int
 
@@ -45,10 +47,10 @@ class AgentObservation(BaseModel):
 class Observation(BaseModel):
     """Canonical v1 policy observation returned by the authoritative Rust API."""
     model_config = ConfigDict(extra="forbid")
-    protocol_version: Literal[PROTOCOL_VERSION]
+    protocol_version: Literal[1]
     run_id: str = Field(min_length=1)
     step: int = Field(ge=0)
-    observation_mode: Literal["minimal", "normal", "rich", "oracle", "noisy"]
+    observation_mode: Literal["minimal", "normal", "rich", "oracle", "noisy", "directional_fov", "delayed"]
     agent: AgentObservation
     goal: str
     visible_cells: list[VisibleCell]
@@ -66,18 +68,19 @@ class WorldGeneratorConfig(BaseModel):
     min_height: int = Field(ge=5)
     max_height: int = Field(ge=5)
     max_attempts: int = Field(ge=1)
-    min_rooms: int = Field(ge=2, le=3)
-    max_rooms: int = Field(ge=2, le=3)
+    min_rooms: int = Field(ge=2, le=5)
+    max_rooms: int = Field(ge=2, le=5)
     hazard_kinds: list[Literal["electrical", "fire", "toxic_gas"]] = Field(min_length=1)
+    multi_key_chain: bool = False
 
     @model_validator(mode="after")
-    def validate_bounds(self) -> "WorldGeneratorConfig":
+    def validate_bounds(self) -> WorldGeneratorConfig:
         if self.min_width > self.max_width or self.min_height > self.max_height:
             raise ValueError("generator minimum dimensions cannot exceed maximum dimensions")
         if self.min_rooms > self.max_rooms:
             raise ValueError("generator minimum rooms cannot exceed maximum rooms")
-        if self.max_rooms == 3 and self.min_width < 7:
-            raise ValueError("three-room worlds require a minimum width of 7")
+        if self.max_rooms >= 3 and self.min_width < self.max_rooms * 2 + 1:
+            raise ValueError("multi-room worlds require a minimum width of 2 * max_rooms + 1")
         return self
 
 
@@ -88,6 +91,7 @@ class WorldValidation(BaseModel):
     required_key_reachable: bool
     exit_reachable: bool
     solvable: bool
+    optimal_steps: int | None = Field(default=None, ge=1)
 
 
 class WorldManifest(BaseModel):
@@ -121,6 +125,7 @@ class RewardConfig(BaseModel):
     invalid_action_penalty: int
     terminal_success: int
     terminal_failure: int
+    distance_shaping_weight: int = Field(default=0, ge=0)
 
 
 class Event(BaseModel):
@@ -187,7 +192,7 @@ class ActionResult(BaseModel):
     metrics: Metrics
 
     @model_validator(mode="after")
-    def validate_terminal_state(self) -> "ActionResult":
+    def validate_terminal_state(self) -> ActionResult:
         if self.done != (self.terminal_reason is not None):
             raise ValueError("terminal_reason must be present exactly when done")
         return self
@@ -202,7 +207,7 @@ class EpisodeState(BaseModel):
     step: int = Field(ge=0)
 
     @model_validator(mode="after")
-    def validate_terminal_state(self) -> "EpisodeState":
+    def validate_terminal_state(self) -> EpisodeState:
         if self.done != (self.terminal_reason is not None):
             raise ValueError("terminal_reason must be present exactly when done")
         return self
@@ -253,7 +258,7 @@ class PlannerMetadata(BaseModel):
     planning_time_ms: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
-    def validate_finite_values(self) -> "PlannerMetadata":
+    def validate_finite_values(self) -> PlannerMetadata:
         if self.planning_time_ms is not None and not math.isfinite(self.planning_time_ms):
             raise ValueError("planning_time_ms must be finite")
         return self
@@ -268,7 +273,7 @@ class AgentMetadata(BaseModel):
     planner: PlannerMetadata | None = None
 
     @model_validator(mode="after")
-    def validate_finite_values(self) -> "AgentMetadata":
+    def validate_finite_values(self) -> AgentMetadata:
         if any(value is not None and not math.isfinite(value) for value in (self.confidence, self.value_estimate, self.policy_entropy)):
             raise ValueError("agent metadata values must be finite")
         return self
@@ -285,7 +290,7 @@ class TrajectoryStep(BaseModel):
     """Versioned, analysis-ready record of one authoritative policy transition."""
     model_config = ConfigDict(extra="forbid")
     trajectory_schema_version: Literal[1]
-    dataset_schema_version: Literal[DATASET_SCHEMA_VERSION]
+    dataset_schema_version: Literal[1]
     experiment_id: str | None = None
     world_manifest: WorldManifest | None = None
     reward_config: RewardConfig | None = None
@@ -295,7 +300,7 @@ class TrajectoryStep(BaseModel):
     seed: int = Field(ge=0)
     step: int = Field(ge=1)
     simulation_time: int = Field(ge=0)
-    observation_mode: Literal["minimal", "normal", "rich", "oracle", "noisy"]
+    observation_mode: Literal["minimal", "normal", "rich", "oracle", "noisy", "directional_fov", "delayed"]
     policy_state_mode: Literal["reset", "preserve"]
     initialization_latency_ms: float | None = Field(default=None, ge=0)
     observation: Observation
@@ -325,7 +330,7 @@ class TrajectoryStep(BaseModel):
     next_research_snapshot: dict[str, object] | None = None
 
     @model_validator(mode="after")
-    def validate_transition(self) -> "TrajectoryStep":
+    def validate_transition(self) -> TrajectoryStep:
         if self.done != (self.terminal_reason is not None):
             raise ValueError("terminal_reason must be present exactly when done")
         if self.observation.run_id != self.run_id or self.next_observation.run_id != self.run_id:

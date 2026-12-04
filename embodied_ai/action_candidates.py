@@ -5,7 +5,6 @@ from typing import Any
 
 from .schemas import ActionRequest
 
-
 _BASIC_ACTIONS = (
     ActionRequest(type="move", direction="north"),
     ActionRequest(type="move", direction="south"),

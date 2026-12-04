@@ -1,6 +1,14 @@
 import pytest
 
-from embodied_ai.analysis import TrajectoryValidationError, check_reproducibility, filter_trajectory, replay_fingerprint, summarize_trajectory, validate_trajectory, verify_replay
+from embodied_ai.analysis import (
+    TrajectoryValidationError,
+    check_reproducibility,
+    filter_trajectory,
+    replay_fingerprint,
+    summarize_trajectory,
+    validate_trajectory,
+    verify_replay,
+)
 
 
 def records():

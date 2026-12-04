@@ -1,11 +1,20 @@
 """Provider boundary: a model can choose an action, never mutate an environment."""
 from __future__ import annotations
-import asyncio, json, os, time
+
+import asyncio
+import json
+import os
+import time
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
-from .context import AgentContext, SYSTEM_PROMPT
-from .schemas import AgentDecision, ActionRequest
+
+from .context import SYSTEM_PROMPT, AgentContext
+from .schemas import ActionRequest, ActionType, AgentDecision
+
+Direction = Literal["north", "south", "east", "west"]
+
 
 class Policy(Protocol):
     name: str
@@ -52,7 +61,13 @@ class CallablePolicy:
 class ScriptedProvider:
     name = "scripted"
     """Deterministic success route; safe for tests and repeatable benchmarks."""
-    route=[("move","east"),("move","east"),("move","east"),("move","north"),("move","north"),("open",None),("pickup",None),("move","south"),("move","south"),("move","south"),("move","east"),("move","east"),("open",None),("move","east"),("move","east"),("move","east"),("move","south"),("move","east"),("move","east"),("move","east"),("move","east"),("move","north"),("move","north"),("open",None),("move","east")]
+    route: tuple[tuple[ActionType, Direction | None], ...] = (
+        ("move", "east"), ("move", "east"), ("move", "east"), ("move", "north"), ("move", "north"),
+        ("open", None), ("pickup", None), ("move", "south"), ("move", "south"), ("move", "south"),
+        ("move", "east"), ("move", "east"), ("open", None), ("move", "east"), ("move", "east"),
+        ("move", "east"), ("move", "south"), ("move", "east"), ("move", "east"), ("move", "east"),
+        ("move", "east"), ("move", "north"), ("move", "north"), ("open", None), ("move", "east"),
+    )
     def __init__(self): self.reset()
     def reset(self, seed: int | None = None) -> None: self.index=0
     def act(self, observation: dict) -> ActionRequest: return self.choose_action(observation)
@@ -75,7 +90,7 @@ class RandomValidProvider:
 class ExplorerProvider:
     """Deterministic coverage baseline alternating local inspection and movement."""
     name = "explorer"
-    directions = ("east", "north", "west", "south")
+    directions: tuple[Direction, ...] = ("east", "north", "west", "south")
     def __init__(self): self.reset()
     def reset(self, seed: int | None = None) -> None: self.turn = 0
     def act(self, observation: dict) -> ActionRequest: return self.choose_action(observation)
@@ -88,7 +103,7 @@ class ExplorerProvider:
 class CautiousProvider:
     """Deterministic baseline that avoids observed adjacent active hazards and walls."""
     name = "cautious"
-    directions = (("east", (1, 0)), ("south", (0, 1)), ("north", (0, -1)), ("west", (-1, 0)))
+    directions: tuple[tuple[Direction, tuple[int, int]], ...] = (("east", (1, 0)), ("south", (0, 1)), ("north", (0, -1)), ("west", (-1, 0)))
     def __init__(self): self.reset()
     def reset(self, seed: int | None = None) -> None: self.turn = 0
     def act(self, observation: dict) -> ActionRequest: return self.choose_action(observation)
@@ -132,7 +147,7 @@ class GeminiProvider:
         self.last_token_usage = None
         self.last_attempts = 0
         started=time.perf_counter()
-        self.last_backoff_ms = []
+        self.last_backoff_ms: list[int] = []
         def record_backoff(retry_state):
             self.last_backoff_ms.append(round(retry_state.next_action.sleep * 1000))
         def request(): return self.client.models.generate_content(model=self.model, contents=prompt, config={"system_instruction":SYSTEM_PROMPT,"response_mime_type":"application/json","response_json_schema":schema})
@@ -141,9 +156,9 @@ class GeminiProvider:
                 with attempt:
                     self.last_attempts = attempt.retry_state.attempt_number
                     response=await asyncio.wait_for(asyncio.to_thread(request), timeout=self.timeout_seconds)
-        except asyncio.TimeoutError as error:
+        except TimeoutError as error:
             raise RuntimeError("ProviderTimeout: Gemini request exceeded its deadline") from error
-        except (TimeoutError, ConnectionError) as error:
+        except ConnectionError as error:
             raise RuntimeError("ProviderUnavailable: Gemini request failed after retries") from error
         try: decision=AgentDecision.model_validate_json(response.text)
         except Exception as error: raise RuntimeError(f"ProviderMalformedResponse: {error}") from error

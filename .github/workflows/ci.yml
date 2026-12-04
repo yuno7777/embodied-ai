@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  python-lint-type-test:
+    name: Python Lint, Typecheck & CPU Smoke Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install package and dev tools
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Lint with ruff
+        run: ruff check embodied_ai tests
+      - name: Typecheck with mypy
+        run: mypy embodied_ai
+      - name: Run CPU unit & smoke tests
+        run: python -m pytest -q
+
+  rust-sim-core:
+    name: Rust Sim-Core & Sim-Server Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  live-smoke-regression:
+    name: Live Rust sim-server Smoke Regression
+    runs-on: ubuntu-latest
+    needs: [python-lint-type-test, rust-sim-core]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python package
+        run: python -m pip install --upgrade pip && python -m pip install -e .
+      - name: Run deterministic live sim-server smoke test
+        run: bash scripts/smoke_test.sh 8096 data/smoke-ci
+
+  frontend-observer:
+    name: Frontend Observer Lint, Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend/observer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/observer/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm exec -- tsc --noEmit -p tsconfig.json
+      - name: Run Vitest tests
+        run: npm run test
+      - name: Production build
+        run: npm run build

@@ -9,7 +9,7 @@
     "protocol_version": { "type": "integer", "const": 1 },
     "run_id": { "type": "string", "minLength": 1 },
     "step": { "type": "integer", "minimum": 0 },
-    "observation_mode": { "type": "string", "enum": ["minimal", "normal", "rich", "oracle", "noisy"] },
+    "observation_mode": { "type": "string", "enum": ["minimal", "normal", "rich", "oracle", "noisy", "directional_fov", "delayed"] },
     "agent": { "$ref": "#/$defs/AgentObservation" },
     "goal": { "type": "string" },
     "visible_cells": { "type": "array", "items": { "$ref": "#/$defs/VisibleCell" } },

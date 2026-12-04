@@ -1,16 +1,56 @@
 from __future__ import annotations
-import argparse, json
+
+import argparse
+import json
 from pathlib import Path
+
 from .analysis import check_reproducibility, filter_trajectory, load_jsonl, summarize_trajectory, verify_replay
-from .benchmark import GeneralizationPlan, SeedPartition, audit_generalization_report, benchmark_parallel_scaling, benchmark_remote, compare_benchmarks, compare_generalization_reports, evaluate_generalization_remote, generated_hazard_kinds, generated_mechanics_signature, generated_room_count, generated_world_validation, generator_config_fingerprint, summarize_generalization
+from .benchmark import (
+    GeneralizationPlan,
+    SeedPartition,
+    audit_generalization_report,
+    benchmark_parallel_scaling,
+    benchmark_remote,
+    compare_benchmarks,
+    compare_generalization_reports,
+    evaluate_generalization_remote,
+    generated_hazard_kinds,
+    generated_mechanics_signature,
+    generated_room_count,
+    generated_world_validation,
+    generator_config_fingerprint,
+    summarize_generalization,
+)
 from .datasets import export_csv, export_jsonl, export_parquet, summarize_world_model_dataset
-from .experiments import ExperimentManifest, audit_experiment_manifest, load_experiment_manifest, reconcile_manifest_provenance
+from .dqn import DuelingDQNConfig, DuelingDQNPolicy, train_dueling_dqn
 from .environment import EmbodiedEnv, EmbodiedEnvConfig
-from .learning import TabularQConfig, TabularQPolicy, checkpoint_fingerprint, evaluate_tabular_partitions, evaluate_tabular_q, train_tabular_q
+from .evaluator import evaluate_policy
+from .experiment_config import load_training_config, snapshot_training_config
+from .experiments import ExperimentManifest, audit_experiment_manifest, load_experiment_manifest, reconcile_manifest_provenance
+from .learning import (
+    MLPQConfig,
+    MLPQPolicy,
+    TabularQConfig,
+    TabularQPolicy,
+    checkpoint_fingerprint,
+    evaluate_tabular_partitions,
+    evaluate_tabular_q,
+    train_mlp_q,
+    train_tabular_q,
+)
+from .observation_encoder import ObservationEncoder, ObservationEncoderConfig
+from .offline_rl import BehaviorCloningPolicy, IQLPolicy, train_iql
+from .ood import run_ood_matrix
 from .paths import ROOT
-from .providers import CautiousProvider, ExplorerProvider, GeminiProvider, ScriptedProvider, RandomValidProvider, MockReasoningProvider
+from .ppo import MaskedPPOConfig, MaskedPPOPolicy, train_masked_ppo
+from .providers import CautiousProvider, ExplorerProvider, GeminiProvider, MockReasoningProvider, RandomValidProvider, ScriptedProvider
+from .registry import list_experiments, prune_old_runs
+from .rollout_renderer import render_replay_to_animated_svg, render_replay_to_svg
 from .runner import run_remote
 from .schemas import RewardConfig
+from .slam_memory import EgocentricSLAMConfig, EgocentricSLAMMemory
+from .study import run_multi_seed_study
+
 
 def provider_for(name: str, seed: int, model: str | None = None):
     providers = {
@@ -37,6 +77,10 @@ def main():
     train_q=sub.add_parser('train-tabular'); train_q.add_argument('--seed-start',type=int,default=0); train_q.add_argument('--episodes',type=int,default=20); train_q.add_argument('--max-steps',type=int,default=128); train_q.add_argument('--learning-rate',type=float,default=.2); train_q.add_argument('--discount',type=float,default=.95); train_q.add_argument('--epsilon',type=float,default=.2); train_q.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); train_q.add_argument('--generator-config',type=Path); train_q.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q.json'); train_q.add_argument('--server-url')
     eval_q=sub.add_parser('evaluate-tabular'); eval_q.add_argument('--checkpoint',type=Path,required=True); eval_q.add_argument('--seed-start',type=int,default=9000); eval_q.add_argument('--episodes',type=int,default=10); eval_q.add_argument('--max-steps',type=int,default=128); eval_q.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); eval_q.add_argument('--generator-config',type=Path); eval_q.add_argument('--server-url')
     tabular_generalize=sub.add_parser('generalize-tabular'); tabular_generalize.add_argument('--train-start',type=int,default=0); tabular_generalize.add_argument('--train-count',type=int,default=20); tabular_generalize.add_argument('--validation-start',type=int,default=8_000); tabular_generalize.add_argument('--validation-count',type=int,default=10); tabular_generalize.add_argument('--test-start',type=int,default=9_000); tabular_generalize.add_argument('--test-count',type=int,default=10); tabular_generalize.add_argument('--max-steps',type=int,default=128); tabular_generalize.add_argument('--learning-rate',type=float,default=.2); tabular_generalize.add_argument('--discount',type=float,default=.95); tabular_generalize.add_argument('--epsilon',type=float,default=.2); tabular_generalize.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); tabular_generalize.add_argument('--generator-config',type=Path); tabular_generalize.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q_generalization.json'); tabular_generalize.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'tabular-generalization'); tabular_generalize.add_argument('--server-url')
+    train_mlp=sub.add_parser('train-mlp'); train_mlp.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/mlp-q-v1.json).'); train_mlp.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_mlp.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'mlp_q.json'); train_mlp.add_argument('--server-url')
+    train_dqn_p=sub.add_parser('train-dqn'); train_dqn_p.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/dueling-dqn-v1.json).'); train_dqn_p.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_dqn_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'dueling_dqn.json'); train_dqn_p.add_argument('--server-url')
+    train_ppo_p=sub.add_parser('train-ppo'); train_ppo_p.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/masked-ppo-v1.json).'); train_ppo_p.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_ppo_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'masked_ppo.json'); train_ppo_p.add_argument('--server-url')
+    eval_p=sub.add_parser('eval-policy'); eval_source=eval_p.add_mutually_exclusive_group(required=True); eval_source.add_argument('--checkpoint',type=Path,help='Path to a saved tabular_q, mlp_q, dueling_dqn, or masked_ppo checkpoint.'); eval_source.add_argument('--provider',choices=provider_choices,help='Built-in deterministic or model provider.'); eval_p.add_argument('--seed-start',type=int,default=9000); eval_p.add_argument('--episodes',type=int,default=10); eval_p.add_argument('--max-steps',type=int,default=128); eval_p.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); eval_p.add_argument('--grid-radius',type=int,default=3); eval_p.add_argument('--num-frames',type=int,default=1); eval_p.add_argument('--use-slam-memory',action='store_true'); eval_p.add_argument('--slam-radius',type=int,default=5); eval_p.add_argument('--generator-config',type=Path); eval_p.add_argument('--export-trajectories',type=Path); eval_p.add_argument('--output',type=Path); eval_p.add_argument('--server-url')
     c=sub.add_parser('analyze'); c.add_argument('--trajectory',type=Path,required=True); c.add_argument('--output',type=Path)
     d=sub.add_parser('compare'); d.add_argument('--left',type=Path,required=True); d.add_argument('--right',type=Path,required=True); d.add_argument('--output',type=Path)
     generalization_compare=sub.add_parser('compare-generalization'); generalization_compare.add_argument('--left',type=Path,required=True); generalization_compare.add_argument('--right',type=Path,required=True); generalization_compare.add_argument('--output',type=Path)
@@ -46,6 +90,12 @@ def main():
     experiment_audit=sub.add_parser('audit-experiment'); experiment_audit.add_argument('--manifest',type=Path,required=True); experiment_audit.add_argument('--trajectory',type=Path); experiment_audit.add_argument('--output',type=Path)
     f=sub.add_parser('verify-replay'); f.add_argument('--replay',type=Path,required=True)
     g=sub.add_parser('check-reproducibility'); g.add_argument('--left',type=Path,required=True); g.add_argument('--right',type=Path,required=True)
+    study_p=sub.add_parser('study'); study_p.add_argument('--config',type=Path,required=True,help='JSON experiment config file.'); study_p.add_argument('--override',action='append',default=[]); study_p.add_argument('--policy-seeds',default='0,1,2',help='Comma-separated training policy seeds.'); study_p.add_argument('--eval-seed-start',type=int,default=9000); study_p.add_argument('--eval-episodes',type=int,default=10); study_p.add_argument('--eval-checkpoints',type=int,default=1); study_p.add_argument('--reward-config',type=Path); study_p.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'study'); study_p.add_argument('--server-url')
+    render_p=sub.add_parser('render-replay'); render_p.add_argument('--replay',type=Path,required=True); render_p.add_argument('--output',type=Path,required=True); render_p.add_argument('--cell-px',type=int,default=32); render_p.add_argument('--animated',action='store_true'); render_p.add_argument('--fps',type=float,default=4.0)
+    iql_p=sub.add_parser('train-iql'); iql_p.add_argument('--trajectory',type=Path,required=True); iql_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'iql.json'); iql_p.add_argument('--epochs',type=int,default=10); iql_p.add_argument('--batch-size',type=int,default=32); iql_p.add_argument('--learning-rate',type=float,default=1e-3); iql_p.add_argument('--expectile-tau',type=float,default=0.7); iql_p.add_argument('--seed',type=int,default=0)
+    list_exp=sub.add_parser('list-experiments'); list_exp.add_argument('--root',type=Path,default=ROOT/'data')
+    prune_p=sub.add_parser('prune-runs'); prune_p.add_argument('--runs-dir',type=Path,default=ROOT/'data'/'runs'); prune_p.add_argument('--keep-latest',type=int,default=20); prune_p.add_argument('--apply',action='store_true',help='Actually delete files (default is dry-run).')
+    ood_p=sub.add_parser('ood-matrix'); ood_src=ood_p.add_mutually_exclusive_group(required=True); ood_src.add_argument('--checkpoint',type=Path); ood_src.add_argument('--provider',choices=provider_choices); ood_p.add_argument('--seed-start',type=int,default=9000); ood_p.add_argument('--episodes',type=int,default=5); ood_p.add_argument('--max-steps',type=int,default=128); ood_p.add_argument('--grid-radius',type=int,default=3); ood_p.add_argument('--num-frames',type=int,default=1); ood_p.add_argument('--use-slam-memory',action='store_true'); ood_p.add_argument('--slam-radius',type=int,default=5); ood_p.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'ood-matrix'); ood_p.add_argument('--server-url')
     args=p.parse_args()
     if args.cmd=='run':
         if not args.server_url: p.error('Runs require --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
@@ -61,7 +111,7 @@ def main():
         if generator_config is not None and not isinstance(generator_config,dict): p.error('--generator-config must contain a JSON object')
         if args.reward_config and not isinstance(reward_config,dict): p.error('--reward-config must contain a JSON object')
         if reward_config is not None:
-            try: reward_config=RewardConfig.model_validate(reward_config).model_dump(mode='json')
+            try: reward_config=RewardConfig.model_validate(reward_config).model_dump(mode='json', exclude_unset=True)
             except ValueError as error: p.error(f'--reward-config is invalid: {error}')
         if generator_config is not None and args.generated_world_seed is None: p.error('--generator-config requires --generated-world-seed')
         generated_world={"seed":args.generated_world_seed, **({"config":generator_config} if generator_config is not None else {})} if args.generated_world_seed is not None else None
@@ -164,6 +214,90 @@ def main():
         report=summarize_generalization(rows) | {'experiment_id':manifest.experiment_id,'experiment_manifest':manifest_path.name,'checkpoint':str(checkpoint),'checkpoint_fingerprint':checkpoint_hash,'engine_version':'rust-v1','observation_mode':args.observation_mode,'world_distribution':partitions,'generator_config':generator_config,'generator_configs_by_partition':None,'generator_config_fingerprint':config_fingerprint,'generator_config_fingerprints_by_partition':None,'episode_results':rows}
         (args.output/'tabular_generalization_report.json').write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8'); export_jsonl(rows,args.output/'tabular_generalization_episodes.jsonl')
         print(json.dumps(report,indent=2))
+    elif args.cmd=='train-mlp':
+        if not args.server_url: p.error('MLP training requires --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
+        try:
+            cfg=load_training_config(args.config, args.override)
+            generator_config=json.loads(Path(cfg.generator_config_path).read_text(encoding='utf-8')) if cfg.generator_config_path else None
+            encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=cfg.grid_radius))
+            policy=MLPQPolicy(MLPQConfig(obs_dim=encoder.feature_dim*cfg.num_frames,hidden_dim=cfg.hidden_dim,learning_rate=cfg.learning_rate,discount=cfg.discount,epsilon_start=cfg.epsilon_start,epsilon_end=cfg.epsilon_end,epsilon_decay_steps=cfg.epsilon_decay_steps,target_update_tau=cfg.target_update_tau,max_grad_norm=cfg.max_grad_norm),seed=cfg.policy_seed)
+            seeds=list(range(cfg.seed_start,cfg.seed_start+cfg.episodes))
+            episodes, train_stats=train_mlp_q(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=cfg.observation_mode)),policy,seeds,encoder=encoder,num_frames=cfg.num_frames,replay_capacity=cfg.replay_capacity,batch_size=cfg.batch_size,warmup_steps=cfg.warmup_steps,max_steps=cfg.max_steps,reward_scale=cfg.reward_scale,reward_clip=cfg.reward_clip,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}})
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        checkpoint=policy.save(args.checkpoint)
+        checkpoint_hash=checkpoint_fingerprint(checkpoint)
+        snapshot_path=snapshot_training_config(cfg, checkpoint.parent, f"{checkpoint.stem}.config.snapshot.json")
+        manifest=ExperimentManifest(scenario_id='procedural',seed=cfg.seed_start,provider='mlp_q',observation_mode=cfg.observation_mode,memory_mode='none',memory_window=1,max_steps=cfg.max_steps,generator_version=1,generated_world={"config":generator_config} if generator_config is not None else {},agent_config={"algorithm":"mlp_q","checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"config_fingerprint":cfg.fingerprint(),"episodes":cfg.episodes,"phase":"train"})
+        manifest_path=manifest.persist(checkpoint.parent)
+        print(json.dumps({"policy":"mlp_q","observation_mode":cfg.observation_mode,"episodes":len(episodes),"checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"experiment_manifest":str(manifest_path),"mean_reward":sum(item["total_reward"] for item in episodes)/len(episodes),"train_stats":train_stats},indent=2))
+    elif args.cmd=='train-dqn':
+        if not args.server_url: p.error('DQN training requires --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
+        try:
+            cfg=load_training_config(args.config, args.override)
+            generator_config=json.loads(Path(cfg.generator_config_path).read_text(encoding='utf-8')) if cfg.generator_config_path else None
+            encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=cfg.grid_radius))
+            slam_dim=EgocentricSLAMMemory(EgocentricSLAMConfig(map_radius=cfg.slam_radius)).feature_dim if cfg.use_slam_memory else 0
+            obs_dim=(encoder.feature_dim+slam_dim)*cfg.num_frames
+            dqn_policy=DuelingDQNPolicy(DuelingDQNConfig(obs_dim=obs_dim,hidden_dim=cfg.hidden_dim,learning_rate=cfg.learning_rate,discount=cfg.discount,epsilon_start=cfg.epsilon_start,epsilon_end=cfg.epsilon_end,epsilon_decay_steps=cfg.epsilon_decay_steps,target_update_tau=cfg.target_update_tau,max_grad_norm=cfg.max_grad_norm,double_dqn=cfg.double_dqn,dueling=cfg.dueling,noisy_net=cfg.noisy_net),seed=cfg.policy_seed)
+            seeds=list(range(cfg.seed_start,cfg.seed_start+cfg.episodes))
+            episodes, train_stats=train_dueling_dqn(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=cfg.observation_mode)),dqn_policy,seeds,encoder=encoder,num_frames=cfg.num_frames,use_slam_memory=cfg.use_slam_memory,slam_radius=cfg.slam_radius,replay_capacity=cfg.replay_capacity,batch_size=cfg.batch_size,warmup_steps=cfg.warmup_steps,max_steps=cfg.max_steps,reward_scale=cfg.reward_scale,reward_clip=cfg.reward_clip,intrinsic_reward_coef=cfg.intrinsic_reward_coef,n_step=cfg.n_step,per_alpha=cfg.per_alpha,per_beta_start=cfg.per_beta_start,per_beta_end=cfg.per_beta_end,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}})
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        checkpoint=dqn_policy.save(args.checkpoint)
+        checkpoint_hash=checkpoint_fingerprint(checkpoint)
+        snapshot_path=snapshot_training_config(cfg, checkpoint.parent, f"{checkpoint.stem}.config.snapshot.json")
+        manifest=ExperimentManifest(scenario_id='procedural',seed=cfg.seed_start,provider='dueling_dqn',observation_mode=cfg.observation_mode,memory_mode='none',memory_window=1,max_steps=cfg.max_steps,generator_version=1,generated_world={"config":generator_config} if generator_config is not None else {},agent_config={"algorithm":"dueling_dqn","use_slam_memory":cfg.use_slam_memory,"checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"config_fingerprint":cfg.fingerprint(),"episodes":cfg.episodes,"phase":"train"})
+        manifest_path=manifest.persist(checkpoint.parent)
+        print(json.dumps({"policy":"dueling_dqn","observation_mode":cfg.observation_mode,"use_slam_memory":cfg.use_slam_memory,"episodes":len(episodes),"checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"experiment_manifest":str(manifest_path),"mean_reward":sum(item["total_reward"] for item in episodes)/len(episodes),"train_stats":train_stats},indent=2))
+    elif args.cmd=='train-ppo':
+        if not args.server_url: p.error('PPO training requires --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
+        try:
+            cfg=load_training_config(args.config, args.override)
+            generator_config=json.loads(Path(cfg.generator_config_path).read_text(encoding='utf-8')) if cfg.generator_config_path else None
+            encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=cfg.grid_radius))
+            slam_dim=EgocentricSLAMMemory(EgocentricSLAMConfig(map_radius=cfg.slam_radius)).feature_dim if cfg.use_slam_memory else 0
+            obs_dim=(encoder.feature_dim+slam_dim)*cfg.num_frames
+            ppo_policy=MaskedPPOPolicy(MaskedPPOConfig(obs_dim=obs_dim,hidden_dim=cfg.hidden_dim,learning_rate=cfg.learning_rate,discount=cfg.discount,gae_lambda=cfg.gae_lambda,clip_eps=cfg.clip_eps,value_coef=cfg.value_coef,entropy_coef=cfg.entropy_coef,max_grad_norm=cfg.max_grad_norm,rollout_steps=cfg.rollout_steps,update_epochs=cfg.update_epochs,minibatch_size=cfg.minibatch_size),seed=cfg.policy_seed)
+            seeds=list(range(cfg.seed_start,cfg.seed_start+cfg.episodes))
+            episodes, train_stats=train_masked_ppo(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=cfg.observation_mode)),ppo_policy,seeds,encoder=encoder,num_frames=cfg.num_frames,use_slam_memory=cfg.use_slam_memory,slam_radius=cfg.slam_radius,max_steps=cfg.max_steps,reward_scale=cfg.reward_scale,reward_clip=cfg.reward_clip,intrinsic_reward_coef=cfg.intrinsic_reward_coef,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}})
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        checkpoint=ppo_policy.save(args.checkpoint)
+        checkpoint_hash=checkpoint_fingerprint(checkpoint)
+        snapshot_path=snapshot_training_config(cfg, checkpoint.parent, f"{checkpoint.stem}.config.snapshot.json")
+        manifest=ExperimentManifest(scenario_id='procedural',seed=cfg.seed_start,provider='masked_ppo',observation_mode=cfg.observation_mode,memory_mode='none',memory_window=1,max_steps=cfg.max_steps,generator_version=1,generated_world={"config":generator_config} if generator_config is not None else {},agent_config={"algorithm":"masked_ppo","use_slam_memory":cfg.use_slam_memory,"checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"config_fingerprint":cfg.fingerprint(),"episodes":cfg.episodes,"phase":"train"})
+        manifest_path=manifest.persist(checkpoint.parent)
+        print(json.dumps({"policy":"masked_ppo","observation_mode":cfg.observation_mode,"use_slam_memory":cfg.use_slam_memory,"episodes":len(episodes),"checkpoint":str(checkpoint),"checkpoint_fingerprint":checkpoint_hash,"config_snapshot":str(snapshot_path),"experiment_manifest":str(manifest_path),"mean_reward":sum(item["total_reward"] for item in episodes)/len(episodes),"train_stats":train_stats},indent=2))
+    elif args.cmd=='eval-policy':
+        if not args.server_url: p.error('Policy evaluation requires --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
+        try:
+            generator_config=json.loads(args.generator_config.read_text(encoding='utf-8')) if args.generator_config else None
+            if generator_config is not None and not isinstance(generator_config,dict): raise ValueError('--generator-config must contain a JSON object')
+            eval_policy: object
+            encoder_for_eval: ObservationEncoder | None = None
+            if args.checkpoint is not None:
+                payload=json.loads(args.checkpoint.read_text(encoding='utf-8'))
+                algo=payload.get('algorithm')
+                if algo == 'mlp_q':
+                    eval_policy=MLPQPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'dueling_dqn':
+                    eval_policy=DuelingDQNPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'masked_ppo':
+                    eval_policy=MaskedPPOPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                else:
+                    eval_policy=TabularQPolicy.load(args.checkpoint)
+            else:
+                eval_policy=provider_for(args.provider, args.seed_start)
+            seeds=list(range(args.seed_start, args.seed_start+args.episodes))
+            report=evaluate_policy(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=args.observation_mode)),eval_policy,seeds,max_steps=args.max_steps,encoder=encoder_for_eval,num_frames=args.num_frames,use_slam_memory=args.use_slam_memory,slam_radius=args.slam_radius,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}},export_trajectories_path=args.export_trajectories)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        if args.output: args.output.parent.mkdir(parents=True,exist_ok=True); args.output.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+        print(json.dumps(report,indent=2))
     elif args.cmd=='analyze':
         records=load_jsonl(args.trajectory)
         report=summarize_trajectory(records)
@@ -241,4 +375,64 @@ def main():
         print(json.dumps(verify_replay(json.loads(args.replay.read_text(encoding='utf-8'))),indent=2))
     elif args.cmd=='check-reproducibility':
         print(json.dumps(check_reproducibility(json.loads(args.left.read_text(encoding='utf-8')),json.loads(args.right.read_text(encoding='utf-8'))),indent=2))
+    elif args.cmd=='study':
+        if not args.server_url: p.error('Multi-seed studies require --server-url for the authoritative Rust simulation. Start .\\scripts\\dev.ps1 first.')
+        try:
+            cfg=load_training_config(args.config, args.override)
+            policy_seeds=[int(s.strip()) for s in args.policy_seeds.split(',') if s.strip()]
+            eval_seeds=list(range(args.eval_seed_start, args.eval_seed_start+args.eval_episodes))
+            generator_config=json.loads(Path(cfg.generator_config_path).read_text(encoding='utf-8')) if cfg.generator_config_path else None
+            reward_cfg=RewardConfig.model_validate(json.loads(args.reward_config.read_text(encoding='utf-8'))).model_dump(mode='json') if args.reward_config else None
+            report=run_multi_seed_study(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=cfg.observation_mode, reward_config=reward_cfg)),cfg,train_policy_seeds=policy_seeds,eval_seeds=eval_seeds,output_dir=args.output,eval_checkpoints=args.eval_checkpoints,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}})
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        print(json.dumps(report,indent=2))
+    elif args.cmd=='render-replay':
+        try:
+            replay_data=json.loads(args.replay.read_text(encoding='utf-8'))
+            rendered=render_replay_to_animated_svg(replay_data, args.output, cell_px=args.cell_px, fps=args.fps) if args.animated else render_replay_to_svg(replay_data, args.output, cell_px=args.cell_px)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        print(json.dumps({"rendered":str(rendered),"animated":args.animated},indent=2))
+    elif args.cmd=='train-iql':
+        try:
+            iql_policy, iql_stats=train_iql(load_jsonl(args.trajectory), epochs=args.epochs, batch_size=args.batch_size, learning_rate=args.learning_rate, expectile_tau=args.expectile_tau, seed=args.seed)
+            saved_iql=iql_policy.save(args.checkpoint)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        print(json.dumps({"policy":"iql","checkpoint":str(saved_iql),"checkpoint_fingerprint":checkpoint_fingerprint(saved_iql),"train_stats":iql_stats},indent=2))
+    elif args.cmd=='list-experiments':
+        print(json.dumps({"root":str(args.root),"experiments":list_experiments(args.root)},indent=2))
+    elif args.cmd=='prune-runs':
+        try:
+            print(json.dumps(prune_old_runs(args.runs_dir, keep_latest=args.keep_latest, dry_run=not args.apply),indent=2))
+        except ValueError as error:
+            p.error(str(error))
+    elif args.cmd=='ood-matrix':
+        if not args.server_url: p.error('OOD matrix evaluation requires --server-url for the authoritative Rust simulation.')
+        try:
+            ood_policy: object
+            ood_encoder: ObservationEncoder | None = None
+            if args.checkpoint is not None:
+                payload=json.loads(args.checkpoint.read_text(encoding='utf-8'))
+                algo=payload.get('algorithm')
+                if algo == 'mlp_q':
+                    ood_policy=MLPQPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'dueling_dqn':
+                    ood_policy=DuelingDQNPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'masked_ppo':
+                    ood_policy=MaskedPPOPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'behavior_cloning':
+                    ood_policy=BehaviorCloningPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'iql':
+                    ood_policy=IQLPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                else:
+                    ood_policy=TabularQPolicy.load(args.checkpoint)
+            else:
+                ood_policy=provider_for(args.provider, args.seed_start)
+            seeds=list(range(args.seed_start, args.seed_start+args.episodes))
+            report=run_ood_matrix(lambda mode: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=mode)), ood_policy, seeds, max_steps=args.max_steps, encoder=ood_encoder, num_frames=args.num_frames, use_slam_memory=args.use_slam_memory, slam_radius=args.slam_radius, output_dir=args.output)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        print(json.dumps(report,indent=2))
 if __name__=='__main__': main()

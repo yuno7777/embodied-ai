@@ -1,5 +1,7 @@
 import unittest
-from embodied_ai.engine import Environment, Action
+
+from embodied_ai.engine import Action, Environment
+
 
 class EngineTests(unittest.TestCase):
  def test_hidden_key_not_visible_from_spawn(self):

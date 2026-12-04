@@ -7,10 +7,66 @@ The current conservative capability assessment is in [research readiness](docs/r
 
 ```mermaid
 flowchart LR
-  P[Gemini or mock provider] -->|one validated Action| R[Rust simulation authority]
-  R -->|filtered Observation + events| P
-  R --> S[Next.js observer]
-  P --> D[JSONL / Parquet trajectories]
+  subgraph Policy & RL Layer [Python Policy & RL Pipeline]
+    ENC[ObservationEncoder + FrameStack]
+    RB[ReplayBuffer ring]
+    POL[MLPQPolicy / TabularQPolicy / Gemini / Scripted]
+    CFG[Experiment Config + Snapshot]
+    EVAL[Deterministic Evaluator + Latency/Hz]
+    ENC --> POL
+    RB --> POL
+    CFG --> POL
+    POL --> EVAL
+  end
+  subgraph Sim [Authoritative Rust Simulation]
+    SRV[sim-server Axum HTTP/WS]
+    CORE[sim-core deterministic engine + generator]
+    SRV <--> CORE
+  end
+  POL -->|validated ActionRequest| SRV
+  SRV -->|filtered public Observation + events| ENC
+  SRV --> OBS[Next.js observer]
+  EVAL --> DATA[JSONL / Parquet / Experiment Manifest]
+```
+
+## Project structure
+
+```text
+embodied-ai/
+├── configs/
+│   ├── experiments/          # Versioned RL configs (tabular-baseline-v1, mlp-q-v1, dueling-dqn-v1, masked-ppo-v1)
+│   ├── generator/            # Procedural 2–5 room, hazard & multi-key lock-chain configs (`multi-key-chain-v1.json`)
+│   └── rewards/              # Authoritative reward profiles (`exploration-v1.json`, `dense-shaping-v1.json`)
+├── embodied_ai/
+│   ├── environment.py        # Gymnasium-style EmbodiedEnv over Rust HTTP API
+│   ├── vec_env.py            # Parallel VecEmbodiedEnv with auto-reset & optional PyTorch hook
+│   ├── gym_adapter.py        # Gymnasium-compatible adapter (SB3 / CleanRL / MaskablePPO ready)
+│   ├── maze_bridge.py        # enlite-ai/maze architecture bridge (CoreEnv, SpaceInterfaces, EventService, KPIRecorder)
+│   ├── observation_encoder.py# Normalized float32 tensor encoder, egocentric grid, action mask, FrameStack
+│   ├── slam_memory.py        # Non-privileged Egocentric Cognitive Map / SLAM belief memory
+│   ├── replay_buffer.py      # Fixed-memory NumPy ReplayBuffer & PrioritizedReplayBuffer (PER)
+│   ├── learning.py           # TabularQPolicy + MLPQPolicy (Adam, grad clip, full checkpoint resume)
+│   ├── dqn.py                # Double/Dueling DQN with PER & full checkpoint resume
+│   ├── ppo.py                # Masked-Action PPO with GAE-lambda & RolloutBuffer
+│   ├── curriculum.py         # Procedural difficulty CurriculumScheduler & L* path efficiency
+│   ├── evaluator.py          # Fixed-seed deterministic eval harness (return, success, latency/Hz, JSONL)
+│   ├── study.py              # Multi-seed study runner (IQM, IQR, 95% bootstrap CIs, Markdown tables)
+│   ├── rollout_renderer.py   # Headless zero-dependency SVG trajectory renderer
+│   ├── logging_utils.py      # Pluggable JsonlMetricLogger + optional TensorBoard / W&B adapters
+│   ├── experiment_config.py  # Pydantic config loader, CLI key=value overrides & SHA-256 snapshotting
+│   ├── datasets.py           # JSONL/Parquet export, world-model transitions & StreamingTrajectoryWriter
+│   ├── benchmark.py          # Multi-run benchmarks, Wilson 95% CIs, exact paired tests, generalization
+│   ├── experiments.py        # Immutable ExperimentManifest & provenance auditing
+│   ├── providers.py          # Scripted, Cautious, Explorer, RandomValid & opt-in Gemini adapters
+│   ├── runner.py             # Remote rollout orchestration & RustRunClient
+│   ├── schemas.py            # Canonical Pydantic v2 wire & trajectory schemas
+│   └── cli.py                # Unified CLI entrypoint (`embodied-ai`)
+├── rust/crates/
+│   ├── sim-core/             # Authoritative world model, procedural generator, solvability checks
+│   └── sim-server/           # Axum HTTP/WebSocket API & replay persistence
+├── frontend/observer/        # Next.js 2D live observer & replay console
+├── tests/                    # Fast CPU unit & 2-step train/eval smoke tests (pytest)
+└── .github/workflows/ci.yml  # CI: ruff, mypy, pytest, cargo fmt/clippy/test
 ```
 
 ## Current V1
@@ -28,7 +84,7 @@ Docker is intentionally not required for the current local setup.
 ## Setup
 
 ```powershell
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 npm install --prefix frontend/observer
 ```
 
@@ -99,6 +155,7 @@ python -m embodied_ai.cli run --scenario survival_room --provider scripted --see
 python -m embodied_ai.cli run --generated-world-seed 42 --provider random_valid --seed 42 --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli run --generated-world-seed 42 --generator-config configs/generator/compact-v1.json --provider random_valid --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli run --generated-world-seed 42 --generator-config configs/generator/three-room-v1.json --provider random_valid --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli run --generated-world-seed 42 --generator-config configs/generator/multi-key-chain-v1.json --provider explorer --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli run --scenario survival_room --reward-config configs/rewards/exploration-v1.json --provider scripted --seed 42 --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli benchmark --scenario survival_room --provider scripted --runs 20 --seed-start 1000 --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli benchmark-scale --provider random_valid --runs 64 --workers 1,8,32,64 --server-url http://127.0.0.1:8080
@@ -114,6 +171,19 @@ python -m embodied_ai.cli audit-experiment --manifest data/runs/YOUR_EXPERIMENT.
 python -m embodied_ai.cli compare-generalization --left data/exports/experiment-a/generalization_report.json --right data/exports/experiment-b/generalization_report.json
 python -m embodied_ai.cli train-tabular --episodes 100 --checkpoint data/checkpoints/tabular_q.json --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli evaluate-tabular --checkpoint data/checkpoints/tabular_q.json --seed-start 9000 --episodes 20 --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli train-mlp --config configs/experiments/mlp-q-v1.json --override episodes=20 --override learning_rate=0.001 --checkpoint data/checkpoints/mlp_q.json --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli train-dqn --config configs/experiments/dueling-dqn-v1.json --override episodes=20 --checkpoint data/checkpoints/dueling_dqn.json --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli train-ppo --config configs/experiments/masked-ppo-v1.json --override episodes=20 --checkpoint data/checkpoints/masked_ppo.json --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli eval-policy --checkpoint data/checkpoints/dueling_dqn.json --use-slam-memory --seed-start 9000 --episodes 20 --export-trajectories data/exports/dqn_eval.jsonl --output data/exports/dqn_eval_report.json --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli eval-policy --checkpoint data/checkpoints/masked_ppo.json --use-slam-memory --seed-start 9000 --episodes 20 --export-trajectories data/exports/ppo_eval.jsonl --output data/exports/ppo_eval_report.json --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli study --config configs/experiments/dueling-dqn-v1.json --policy-seeds 0,1,2 --eval-seed-start 9000 --eval-episodes 10 --eval-checkpoints 4 --reward-config configs/rewards/dense-shaping-v1.json --output data/exports/dqn-study --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli ood-matrix --checkpoint data/checkpoints/dueling_dqn.json --use-slam-memory --seed-start 9000 --episodes 5 --output data/exports/ood-matrix --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli train-iql --trajectory data/runs/YOUR_RUN.trajectory.jsonl --checkpoint data/checkpoints/iql.json
+python -m embodied_ai.cli render-replay --replay data/runs/YOUR_RUN.replay.json --output data/exports/rollout.svg --animated --fps 4
+python -m embodied_ai.cli list-experiments --root data
+python -m embodied_ai.cli prune-runs --runs-dir data/runs --keep-latest 20
+python scripts/bench_throughput.py --server-url http://127.0.0.1:8080 --steps 256 --num-envs 4
+python -m embodied_ai.cli eval-policy --provider cautious --seed-start 9000 --episodes 20 --output data/exports/cautious_eval.json --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli train-tabular --observation-mode noisy --episodes 100 --checkpoint data/checkpoints/tabular_q_noisy.json --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli evaluate-tabular --observation-mode noisy --checkpoint data/checkpoints/tabular_q_noisy.json --seed-start 9000 --episodes 20 --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli train-tabular --generator-config configs/generator/two-room-v1.json --checkpoint data/checkpoints/tabular_q_two_room.json --server-url http://127.0.0.1:8080
@@ -176,9 +246,27 @@ python -m embodied_ai.cli run --provider gemini --server-url http://127.0.0.1:80
 
 Pass `--model <Gemini model name>` to override `GEMINI_MODEL`, `--max-steps <positive integer>` to create an authoritative run with a shorter timeout, or `--observation-mode minimal|normal|rich|noisy|oracle` for a reproducible perception ablation. `normal` is local symbolic perception, `noisy` applies deterministic 20% local-cell dropout, and `oracle` exposes the full symbolic map only as an explicitly labeled research baseline. Oracle results must not be compared as restricted-perception agent performance.
 
+## Expected metrics & baselines
+
+All entries clearly distinguish **Verified** local checks from **TBD** full-scale studies (no synthetic or estimated metrics are reported):
+
+| Policy / Suite | Scope | Status | Verified Output / Notes |
+| --- | --- | --- | --- |
+| `scripted` (catalog `survival_room`) | Live Rust server smoke (`scripts/smoke_test.ps1`, seed 42) | **Verified** | Escapes deterministically (`terminal_reason: escaped`), replay & reward-profile provenance validated |
+| `DuelingDQNPolicy` + PER + `EgocentricSLAMMemory` + `dense-shaping-v1.json` | Live Rust `sim-server` 2-seed study (8 train eps × 64 steps, 2 checkpoints, eval `9000..9003`) | **Verified** | Learning curve `-62.75` (ep 4) → `-61.0` (ep 8, 95% CI `[-62.0, -60.0]`), `invalid_action_rate=0.0`, `5,588 Hz`, `learning_curve.svg` generated |
+| `DuelingDQNPolicy` + PER + `EgocentricSLAMMemory` | Live Rust `sim-server` smoke (10 train eps × 64 steps, eval seeds `9000..9004`) | **Verified** | 640 env steps / 609 optim steps (`mean_loss=0.00083`, `mean_td_error=0.0425`); eval return `-83.6 ± 39.2`, invalid-action rate `0.153`, inference `0.2085 ms` (`4,796 Hz`) |
+| `MaskedPPOPolicy` + GAE + `EgocentricSLAMMemory` | Live Rust `sim-server` smoke (10 train eps × 64 steps, eval seeds `9000..9004`) | **Verified** | 640 env steps / 5 updates (`mean_policy_loss=-0.00386`, `mean_value_loss=0.00240`, `approx_kl=0.00019`); eval return `-186.0 ± 5.06`, inference `0.5347 ms` (`1,870 Hz`) |
+| `MLPQPolicy` + `ReplayBuffer` + `FrameStack` | CPU 2-step train + deterministic eval smoke (`tests/test_rl_pipeline.py`) | **Verified** | Finite forward/backward passes, L2 grad clipping enforced, exact checkpoint resume (weights + Adam + RNG), structured latency/Hz & JSONL export |
+| `TabularQPolicy` | CPU 2-step train + deterministic eval smoke (`tests/test_rl_pipeline.py`, `tests/test_learning.py`) | **Verified** | Truncation bootstrapping preserved, read-only greedy eval, exact RNG state checkpoint resume |
+| Full multi-seed RL study (500+ episodes) | Procedural train/val/test generalization curves | **TBD** | Run `train-dqn` / `train-ppo` at larger step budgets against `sim-server` and archive the generated manifests |
+| `GeminiProvider` | Held-out procedural benchmark (`generalize --provider gemini`) | **TBD** | Requires opt-in `GEMINI_API_KEY`; compare only within identical `observation_mode` |
+
 ## Verify
 
 ```powershell
+ruff check embodied_ai tests
+mypy embodied_ai
+python -m pytest -q
 .\scripts\test_all.ps1
 .\scripts\validate-scenario.ps1
 ```

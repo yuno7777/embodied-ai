@@ -1,9 +1,9 @@
-.PHONY: setup dev dev-rust test test-rust test-python test-frontend benchmark-local format lint
+.PHONY: setup dev dev-rust test test-rust test-python test-frontend benchmark-local format lint lint-python typecheck
 
 SIM_SERVER_URL ?= http://127.0.0.1:8080
 
 setup:
-	python -m pip install -e .
+	python -m pip install -e ".[dev]"
 
 dev:
 	cd rust && cargo run -p sim-server
@@ -29,7 +29,14 @@ benchmark-local:
 	python -m embodied_ai.cli benchmark --runs 10 --seed-start 1000 --server-url $(SIM_SERVER_URL)
 
 format:
+	ruff format embodied_ai tests
 	cd rust && cargo fmt
 
-lint:
+lint-python:
+	ruff check embodied_ai tests
+
+typecheck:
+	mypy embodied_ai
+
+lint: lint-python typecheck
 	cd rust && cargo clippy --all-targets --all-features

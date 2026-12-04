@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.2.0
+
+### Core RL, Offline RL & Planning
+- Added **Factorized Gaussian NoisyNet** exploration (`noisy_net`, `reset_noise()`, deterministic zero-noise evaluation, full checkpoint save/load) and **n-step TD returns** (`n_step` via `NStepTransitionAccumulator`) to `DuelingDQNPolicy` and `train_dueling_dqn`.
+- Wired SLAM count-based **intrinsic exploration bonuses** (`intrinsic_reward_coef`) into `train_dueling_dqn`, `train_masked_ppo`, multi-seed `run_multi_seed_study`, `TrainingExperimentConfig`, and CLI entrypoints.
+- Pre-allocated reusable scratch buffers in `ObservationEncoder` to cut per-step allocation overhead while returning caller-safe array copies.
+- Added pure-NumPy causal **Decision Transformer** (`DecisionTransformerPolicy`, `train_decision_transformer`) with return-to-go prompting (`act_with_rtg`) and checkpoint round-trip.
+- Added budgeted `LLMSubgoalManager` (`max_calls`, `max_tokens`, deterministic fallback to `heuristic_subgoal_manager`) in `embodied_ai/hierarchical.py`.
+- Added full PyTorch truncated-BPTT `train_cnn_gru_ppo` (with `bf16`/`fp16` AMP, `GradScaler`, gradient clipping, and peak VRAM telemetry) for the optional `[ml]` extra.
+
+### Authoritative Rust Engine (`sim-core`) & Schemas
+- Added **trust-gated NPC item trading** in `Action::Give` (`NpcTradedItem` event, direct transfer when inventory/weight allow or drop at agent's feet when full).
+- Added **`multi_key_chain` procedural lock-chain generation** (`service_key` → locked `service_door` → `exit_key` → `exit`) with multi-stage BFS solvability/optimal-step ($L^*$) validation, updated `goal_distance_potential`, JSON/Python schema parity, and `configs/generator/multi-key-chain-v1.json`.
+- Built standalone PyO3/Maturin binding crate `rust/crates/sim-py` (`PyEmbodiedEnv`, `PyVecEnv`) and Python `FastEmbodiedEnv`/`FastVecEnv` wrappers alongside `enlite-ai/maze` bridge (`embodied_ai/maze_bridge.py`).
+
+### Observer UI & Developer Tooling
+- Added inline SVG **learning curves** (Mean, IQM, and 95% CI band) to `/benchmarks`, **keyboard playback shortcuts** (`Space`, `←`, `→`) to `/compare`, and `directional_fov`/`delayed` mode selectors plus **policy telemetry gauges** to the live Observer.
+- Added `scripts/bench_throughput.py`, `scripts/verify_docker_determinism.py`, `Dockerfile`, `docker-compose.yml`, and release wheel workflow (`.github/workflows/release-wheels.yml`).
+
 ## Unreleased
 
 - Fixed observations and discovery timestamps omitting additional items on the same cell; closed-container contents remain hidden until opened.

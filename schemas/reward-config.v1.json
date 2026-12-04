@@ -10,7 +10,8 @@
     "discovery_bonus": { "type": "integer" },
     "invalid_action_penalty": { "type": "integer" },
     "terminal_success": { "type": "integer" },
-    "terminal_failure": { "type": "integer" }
+    "terminal_failure": { "type": "integer" },
+    "distance_shaping_weight": { "type": "integer", "minimum": 0, "default": 0 }
   },
   "required": ["baseline_per_step", "discovery_bonus", "invalid_action_penalty", "terminal_success", "terminal_failure"]
 }

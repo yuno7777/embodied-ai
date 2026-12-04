@@ -4,16 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .paths import ROOT
 from .schemas import validate_trajectory_record
-
 
 EXPERIMENT_MANIFEST_VERSION = 2
 
@@ -34,7 +33,7 @@ class ExperimentManifest(BaseModel):
 
     manifest_version: int = EXPERIMENT_MANIFEST_VERSION
     experiment_id: str = Field(default_factory=lambda: str(uuid4()))
-    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     engine_version: str = "rust-v1"
     action_mode: str = "typed_action_v1"
     source_revision: str | None = Field(default_factory=source_revision)
@@ -57,7 +56,7 @@ class ExperimentManifest(BaseModel):
     agent_config: dict[str, object] | None = None
 
     @model_validator(mode="after")
-    def validate_world_distribution(self) -> "ExperimentManifest":
+    def validate_world_distribution(self) -> ExperimentManifest:
         if self.world_distribution is None:
             return self
         expected = {"train", "validation", "test"}

@@ -1,7 +1,7 @@
 import pytest
 
-from embodied_ai.environment import EmbodiedEnv, EmbodiedEnvConfig
 from embodied_ai import environment
+from embodied_ai.environment import EmbodiedEnv, EmbodiedEnvConfig
 
 
 class FakeClient:

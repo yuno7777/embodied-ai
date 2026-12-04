@@ -1,0 +1,15 @@
+[package]
+name = "sim-py"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "In-process PyO3 bindings for Embodied Worlds sim-core (50k+ steps/sec)"
+
+[lib]
+name = "sim_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"] }
+serde_json = "1"
+sim-core = { path = "../sim-core" }

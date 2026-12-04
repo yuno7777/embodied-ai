@@ -82,6 +82,8 @@ pub struct WorldGeneratorConfig {
     pub max_rooms: u8,
     #[serde(default = "default_hazard_kinds")]
     pub hazard_kinds: Vec<String>,
+    #[serde(default)]
+    pub multi_key_chain: bool,
 }
 
 fn default_min_rooms() -> u8 {
@@ -108,6 +110,7 @@ impl Default for WorldGeneratorConfig {
             min_rooms: default_min_rooms(),
             max_rooms: default_max_rooms(),
             hazard_kinds: default_hazard_kinds(),
+            multi_key_chain: false,
         }
     }
 }
@@ -125,15 +128,15 @@ impl WorldGeneratorConfig {
             || self.min_height > self.max_height
             || self.max_attempts == 0
             || self.min_rooms < 2
-            || self.max_rooms > 3
+            || self.max_rooms > 5
             || self.min_rooms > self.max_rooms
             || self.hazard_kinds.is_empty()
         {
             return Err(SimError::Scenario("invalid world generator bounds".into()));
         }
-        if self.max_rooms == 3 && self.min_width < 7 {
+        if self.max_rooms >= 3 && self.min_width < i32::from(self.max_rooms) * 2 + 1 {
             return Err(SimError::Scenario(
-                "three-room worlds require a minimum width of 7".into(),
+                "multi-room worlds require minimum width of 2 * max_rooms + 1".into(),
             ));
         }
         if self
@@ -156,6 +159,8 @@ pub struct WorldValidation {
     pub required_key_reachable: bool,
     pub exit_reachable: bool,
     pub solvable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimal_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,11 +224,9 @@ impl WorldGenerator {
         // makes topology a reproducible experimental variable rather than an
         // opaque source of random variation.
         let room_count = rng.random_range(self.config.min_rooms..=self.config.max_rooms);
-        let divider_xs = match room_count {
-            2 => vec![width / 2],
-            3 => vec![width / 3, width * 2 / 3],
-            _ => unreachable!("WorldGeneratorConfig validates supported room counts"),
-        };
+        let divider_xs: Vec<i32> = (1..room_count)
+            .map(|idx| (width * i32::from(idx)) / i32::from(room_count))
+            .collect();
         let mut room_spans = vec![];
         let mut room_start = 1;
         for divider_x in &divider_xs {
@@ -231,17 +234,35 @@ impl WorldGenerator {
             room_start = *divider_x + 1;
         }
         room_spans.push((room_start, width - 2));
+        let use_multi_key = self.config.multi_key_chain && !divider_xs.is_empty();
         let spawn = random_position_in_span(&mut rng, room_spans[0], height);
-        let key_room = rng.random_range(0..room_spans.len());
+        let service_key_position = if use_multi_key {
+            Some(loop {
+                let position = random_position_in_span(&mut rng, room_spans[0], height);
+                if position != spawn {
+                    break position;
+                }
+            })
+        } else {
+            None
+        };
+        let key_room = if use_multi_key {
+            rng.random_range(1..room_spans.len())
+        } else {
+            rng.random_range(0..room_spans.len())
+        };
         let key_position = loop {
             let position = random_position_in_span(&mut rng, room_spans[key_room], height);
-            if position != spawn {
+            if position != spawn && Some(position) != service_key_position {
                 break position;
             }
         };
         let supply_position = loop {
             let position = random_position_in_span(&mut rng, room_spans[0], height);
-            if position != spawn && position != key_position {
+            if position != spawn
+                && position != key_position
+                && Some(position) != service_key_position
+            {
                 break position;
             }
         };
@@ -252,6 +273,7 @@ impl WorldGenerator {
             };
             if position != spawn
                 && position != key_position
+                && Some(position) != service_key_position
                 && position != supply_position
                 && position.y != middle_y
                 && !divider_xs.contains(&position.x)
@@ -260,10 +282,15 @@ impl WorldGenerator {
             }
         };
         let water_position = loop {
-            let room = rng.random_range(0..room_spans.len());
+            let room = if use_multi_key && room_spans.len() >= 2 {
+                rng.random_range(0..room_spans.len() - 1)
+            } else {
+                rng.random_range(0..room_spans.len())
+            };
             let position = random_position_in_span(&mut rng, room_spans[room], height);
             if position != spawn
                 && position != key_position
+                && Some(position) != service_key_position
                 && position != supply_position
                 && position != hazard_position
             {
@@ -278,6 +305,7 @@ impl WorldGenerator {
             );
             if position != spawn
                 && position != key_position
+                && Some(position) != service_key_position
                 && position != supply_position
                 && position != hazard_position
                 && position != water_position
@@ -310,20 +338,36 @@ impl WorldGenerator {
         let mut doors = divider_xs
             .iter()
             .enumerate()
-            .map(|(index, divider_x)| Door {
-                id: if index == 0 {
-                    "corridor_door".into()
+            .map(|(index, divider_x)| {
+                if use_multi_key && index == 0 {
+                    Door {
+                        id: "service_door".into(),
+                        position: Pos {
+                            x: *divider_x,
+                            y: middle_y,
+                        },
+                        locked: true,
+                        open: false,
+                        key_id: Some("service_key".into()),
+                        is_exit: false,
+                    }
                 } else {
-                    format!("corridor_door_{}", index + 1)
-                },
-                position: Pos {
-                    x: *divider_x,
-                    y: middle_y,
-                },
-                locked: false,
-                open: true,
-                key_id: None,
-                is_exit: false,
+                    Door {
+                        id: if index == 0 {
+                            "corridor_door".into()
+                        } else {
+                            format!("corridor_door_{}", index + 1)
+                        },
+                        position: Pos {
+                            x: *divider_x,
+                            y: middle_y,
+                        },
+                        locked: false,
+                        open: true,
+                        key_id: None,
+                        is_exit: false,
+                    }
+                }
             })
             .collect::<Vec<_>>();
         doors.push(Door {
@@ -334,7 +378,7 @@ impl WorldGenerator {
             key_id: Some("exit_key".into()),
             is_exit: true,
         });
-        let room_labels = ["Left", "Middle", "Right"];
+        let room_labels = ["Left", "Middle", "Right", "Annex", "Vault"];
         let rooms = room_spans
             .iter()
             .enumerate()
@@ -348,7 +392,11 @@ impl WorldGenerator {
                 },
             })
             .collect::<Vec<_>>();
-        let mut key_to_exit = vec![spawn, key_position];
+        let mut key_to_exit = if let Some(sk_pos) = service_key_position {
+            vec![spawn, sk_pos, key_position]
+        } else {
+            vec![spawn, key_position]
+        };
         key_to_exit.extend(divider_xs.iter().map(|divider_x| Pos {
             x: *divider_x,
             y: middle_y,
@@ -358,6 +406,55 @@ impl WorldGenerator {
             y: middle_y,
         });
         key_to_exit.push(exit);
+        let mut items = vec![
+            Item {
+                id: "exit_key".into(),
+                name: "Exit key".into(),
+                kind: "key".into(),
+                position: key_position,
+                energy: 0,
+                hydration: 0,
+                health: 0,
+                consumable: false,
+                weight: 1,
+                vision_bonus: 0,
+                cures_status_effects: vec![],
+            },
+            Item {
+                id: "water".into(),
+                name: "Water flask".into(),
+                kind: "water".into(),
+                position: water_position,
+                energy: 0,
+                hydration: 20,
+                health: 0,
+                consumable: true,
+                weight: 1,
+                vision_bonus: 0,
+                cures_status_effects: vec![],
+            },
+        ];
+        if let Some(sk_pos) = service_key_position {
+            items.push(Item {
+                id: "service_key".into(),
+                name: "Service key".into(),
+                kind: "key".into(),
+                position: sk_pos,
+                energy: 0,
+                hydration: 0,
+                health: 0,
+                consumable: false,
+                weight: 1,
+                vision_bonus: 0,
+                cures_status_effects: vec![],
+            });
+        }
+        let goal = if use_multi_key {
+            "Find the service key, unlock the service door, retrieve the exit key, and leave through the marked exit."
+                .into()
+        } else {
+            "Find the exit key and leave through the marked exit.".into()
+        };
         Scenario {
             id: format!("generated_grid_v1_{seed}_{attempt}"),
             name: format!("Generated Grid {seed}"),
@@ -368,36 +465,9 @@ impl WorldGenerator {
             max_steps: (width * height * 2) as u32,
             time_limit: Some((width * height * 3) as u32),
             vision_radius: 2,
-            goal: "Find the exit key and leave through the marked exit.".into(),
+            goal,
             walls,
-            items: vec![
-                Item {
-                    id: "exit_key".into(),
-                    name: "Exit key".into(),
-                    kind: "key".into(),
-                    position: key_position,
-                    energy: 0,
-                    hydration: 0,
-                    health: 0,
-                    consumable: false,
-                    weight: 1,
-                    vision_bonus: 0,
-                    cures_status_effects: vec![],
-                },
-                Item {
-                    id: "water".into(),
-                    name: "Water flask".into(),
-                    kind: "water".into(),
-                    position: water_position,
-                    energy: 0,
-                    hydration: 20,
-                    health: 0,
-                    consumable: true,
-                    weight: 1,
-                    vision_bonus: 0,
-                    cures_status_effects: vec![],
-                },
-            ],
+            items,
             doors,
             hazards: vec![Hazard {
                 id: "hazard".into(),
@@ -471,42 +541,159 @@ pub fn validate_generated_world(scenario: &Scenario) -> WorldValidation {
         && scenario.spawn.y > 0
         && scenario.spawn.y < scenario.height - 1;
     let exit = scenario.doors.iter().find(|door| door.is_exit);
-    let required_key_reachable = exit
+    let key_pos = exit
         .and_then(|door| door.key_id.as_deref())
         .and_then(|key_id| scenario.items.iter().find(|item| item.id == key_id))
-        .is_some_and(|key| reachable(scenario, scenario.spawn, key.position, false));
-    let exit_reachable = exit.is_some_and(|door| {
-        adjacent_positions(door.position)
-            .into_iter()
-            .any(|position| reachable(scenario, scenario.spawn, position, false))
-    });
-    WorldValidation {
-        geometry_valid,
-        spawn_valid,
-        required_key_reachable,
-        exit_reachable,
-        solvable: geometry_valid && spawn_valid && required_key_reachable && exit_reachable,
+        .map(|key| key.position);
+    let interior_locked: Vec<&Door> = scenario
+        .doors
+        .iter()
+        .filter(|door| !door.is_exit && door.locked)
+        .collect();
+    if interior_locked.is_empty() {
+        let dist_spawn_to_key =
+            key_pos.and_then(|pos| shortest_distance(scenario, scenario.spawn, pos, false));
+        let required_key_reachable = dist_spawn_to_key.is_some();
+        let exit_reachable = exit.is_some_and(|door| {
+            adjacent_positions(door.position)
+                .into_iter()
+                .any(|position| {
+                    shortest_distance(scenario, scenario.spawn, position, false).is_some()
+                })
+        });
+        let solvable = geometry_valid && spawn_valid && required_key_reachable && exit_reachable;
+        let optimal_steps = if solvable {
+            match (dist_spawn_to_key, key_pos, exit) {
+                (Some(d_key), Some(k_pos), Some(door)) => adjacent_positions(door.position)
+                    .into_iter()
+                    .filter_map(|adj| shortest_distance(scenario, k_pos, adj, false))
+                    .min()
+                    .map(|d_exit| d_key + d_exit + 3),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        WorldValidation {
+            geometry_valid,
+            spawn_valid,
+            required_key_reachable,
+            exit_reachable,
+            solvable,
+            optimal_steps,
+        }
+    } else {
+        let first_door = interior_locked[0];
+        let first_key_pos = first_door
+            .key_id
+            .as_deref()
+            .and_then(|key_id| scenario.items.iter().find(|item| item.id == key_id))
+            .map(|item| item.position);
+        let dist_spawn_to_first_key =
+            first_key_pos.and_then(|pos| shortest_distance(scenario, scenario.spawn, pos, false));
+        let dist_first_key_to_first_door = first_key_pos.and_then(|pos| {
+            adjacent_positions(first_door.position)
+                .into_iter()
+                .filter_map(|adj| shortest_distance(scenario, pos, adj, false))
+                .min()
+        });
+        let dist_first_door_to_exit_key = key_pos.and_then(|pos| {
+            shortest_distance_with_interior_doors(scenario, first_door.position, pos)
+        });
+        let dist_exit_key_to_exit = match (key_pos, exit) {
+            (Some(k_pos), Some(door)) => adjacent_positions(door.position)
+                .into_iter()
+                .filter_map(|adj| shortest_distance_with_interior_doors(scenario, k_pos, adj))
+                .min(),
+            _ => None,
+        };
+        let required_key_reachable = dist_spawn_to_first_key.is_some()
+            && dist_first_key_to_first_door.is_some()
+            && dist_first_door_to_exit_key.is_some();
+        let exit_reachable = dist_exit_key_to_exit.is_some();
+        let solvable = geometry_valid && spawn_valid && required_key_reachable && exit_reachable;
+        let optimal_steps = if solvable {
+            match (
+                dist_spawn_to_first_key,
+                dist_first_key_to_first_door,
+                dist_first_door_to_exit_key,
+                dist_exit_key_to_exit,
+            ) {
+                (Some(d1), Some(d2), Some(d3), Some(d4)) => Some(d1 + d2 + d3 + d4 + 6),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        WorldValidation {
+            geometry_valid,
+            spawn_valid,
+            required_key_reachable,
+            exit_reachable,
+            solvable,
+            optimal_steps,
+        }
     }
 }
 
-fn reachable(scenario: &Scenario, start: Pos, target: Pos, allow_doors: bool) -> bool {
-    let mut queue = VecDeque::from([start]);
+fn shortest_distance_with_filter<F>(
+    scenario: &Scenario,
+    start: Pos,
+    target: Pos,
+    can_enter: F,
+) -> Option<u32>
+where
+    F: Fn(Pos) -> bool,
+{
+    let mut queue = VecDeque::from([(start, 0u32)]);
     let mut seen = BTreeSet::from([start]);
-    while let Some(position) = queue.pop_front() {
+    while let Some((position, dist)) = queue.pop_front() {
         if position == target {
-            return true;
+            return Some(dist);
         }
         for next in adjacent_positions(position) {
             let in_bounds =
                 next.x >= 0 && next.x < scenario.width && next.y >= 0 && next.y < scenario.height;
-            let wall = scenario.walls.contains(&next);
-            let door = scenario.doors.iter().any(|door| door.position == next);
-            if in_bounds && (!wall || (allow_doors && door)) && seen.insert(next) {
-                queue.push_back(next);
+            if in_bounds && can_enter(next) && seen.insert(next) {
+                queue.push_back((next, dist + 1));
             }
         }
     }
-    false
+    None
+}
+
+pub(crate) fn shortest_distance(
+    scenario: &Scenario,
+    start: Pos,
+    target: Pos,
+    allow_doors: bool,
+) -> Option<u32> {
+    shortest_distance_with_filter(scenario, start, target, |next| {
+        if let Some(door) = scenario.doors.iter().find(|door| door.position == next) {
+            allow_doors || !door.locked || door.open
+        } else {
+            !scenario.walls.contains(&next)
+        }
+    })
+}
+
+fn shortest_distance_with_interior_doors(
+    scenario: &Scenario,
+    start: Pos,
+    target: Pos,
+) -> Option<u32> {
+    shortest_distance_with_filter(scenario, start, target, |next| {
+        if let Some(door) = scenario.doors.iter().find(|door| door.position == next) {
+            !door.is_exit || door.open
+        } else {
+            !scenario.walls.contains(&next)
+        }
+    })
+}
+
+#[cfg(test)]
+fn reachable(scenario: &Scenario, start: Pos, target: Pos, allow_doors: bool) -> bool {
+    shortest_distance(scenario, start, target, allow_doors).is_some()
 }
 
 fn adjacent_positions(position: Pos) -> [Pos; 4] {
@@ -563,11 +750,35 @@ mod tests {
             .map(|seed| generator.generate(seed).unwrap())
             .collect::<Vec<_>>();
         assert!(worlds.iter().all(|world| world.validation.solvable));
+        assert!(worlds.iter().all(|world| {
+            world
+                .validation
+                .optimal_steps
+                .is_some_and(|steps| steps >= 3)
+        }));
         assert!(
             worlds
                 .windows(2)
                 .any(|pair| pair[0].world_hash != pair[1].world_hash)
         );
+    }
+
+    #[test]
+    fn generates_four_and_five_room_solvable_worlds() {
+        let config = WorldGeneratorConfig {
+            min_width: 13,
+            max_width: 17,
+            min_height: 7,
+            max_height: 9,
+            min_rooms: 4,
+            max_rooms: 5,
+            ..WorldGeneratorConfig::default()
+        };
+        let generator = WorldGenerator::new(config).expect("valid 4-5 room config");
+        let manifest = generator.generate(77).expect("solvable 4-5 room world");
+        assert!(manifest.validation.solvable);
+        assert!(manifest.scenario.rooms.len() >= 4 && manifest.scenario.rooms.len() <= 5);
+        assert!(manifest.validation.optimal_steps.is_some_and(|s| s >= 3));
     }
 
     #[test]
@@ -694,7 +905,7 @@ mod tests {
 
     #[test]
     fn generator_rejects_unsupported_or_inverted_room_count_ranges() {
-        for (min_rooms, max_rooms) in [(1, 2), (2, 4), (3, 2)] {
+        for (min_rooms, max_rooms) in [(1, 2), (2, 6), (3, 2)] {
             assert!(
                 WorldGenerator::new(WorldGeneratorConfig {
                     min_rooms,
@@ -758,5 +969,65 @@ mod tests {
         assert!(distribution.contains(WorldPartition::Test, 9_000));
         assert!(!distribution.contains(WorldPartition::Train, 9_000));
         assert!(!distribution.contains(WorldPartition::Validation, 9_000));
+    }
+
+    #[test]
+    fn multi_key_chain_generates_solvable_locked_interior_worlds() {
+        let config = WorldGeneratorConfig {
+            min_width: 11,
+            max_width: 15,
+            min_height: 7,
+            max_height: 9,
+            min_rooms: 3,
+            max_rooms: 4,
+            hazard_kinds: vec!["electrical".into(), "fire".into()],
+            multi_key_chain: true,
+            ..WorldGeneratorConfig::default()
+        };
+        let generator = WorldGenerator::new(config).expect("valid multi-key chain config");
+        for seed in 0..8 {
+            let manifest = generator.generate(seed).expect("solvable multi-key world");
+            assert!(manifest.validation.solvable);
+            assert!(manifest.validation.optimal_steps.is_some_and(|s| s >= 6));
+            let service_door = manifest
+                .scenario
+                .doors
+                .iter()
+                .find(|d| d.id == "service_door")
+                .expect("service_door should exist");
+            assert!(service_door.locked && !service_door.open && !service_door.is_exit);
+            assert_eq!(service_door.key_id.as_deref(), Some("service_key"));
+            let service_key = manifest
+                .scenario
+                .items
+                .iter()
+                .find(|i| i.id == "service_key")
+                .expect("service_key should exist");
+            let exit_key = manifest
+                .scenario
+                .items
+                .iter()
+                .find(|i| i.id == "exit_key")
+                .expect("exit_key should exist");
+            // service_key is reachable before unlocking service_door; exit_key is blocked behind it.
+            assert!(reachable(
+                &manifest.scenario,
+                manifest.scenario.spawn,
+                service_key.position,
+                false
+            ));
+            assert!(!reachable(
+                &manifest.scenario,
+                manifest.scenario.spawn,
+                exit_key.position,
+                false
+            ));
+            assert!(reachable(
+                &manifest.scenario,
+                manifest.scenario.spawn,
+                exit_key.position,
+                true
+            ));
+        }
     }
 }

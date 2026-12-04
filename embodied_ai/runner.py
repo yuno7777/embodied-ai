@@ -1,12 +1,17 @@
 """HTTP orchestration client. It can only request observations and submit actions."""
 from __future__ import annotations
-import asyncio, time
+
+import asyncio
+import time
 from collections.abc import Callable
-from typing import Any
 from dataclasses import dataclass, field
+from typing import Any
+
 import httpx
+
 from .context import AgentContext
-from .schemas import ActionResult, AgentDecision, ActionRequest, EpisodeState, Observation, RewardConfig, WorldManifest
+from .schemas import ActionRequest, ActionResult, AgentDecision, EpisodeState, Observation, RewardConfig, WorldManifest
+
 
 @dataclass
 class RemoteRunResult:
@@ -39,13 +44,13 @@ class RustRunClient:
     def create(self, seed: int, max_steps: int | None = None, observation_mode: str = "normal", scenario_id: str | None = None, generated_world: dict[str, Any] | None = None, reward_config: dict[str, int] | None = None) -> dict:
         if scenario_id is not None and generated_world is not None:
             raise ValueError("choose either scenario_id or generated_world")
-        request = {"seed": seed}
+        request: dict[str, Any] = {"seed": seed}
         if scenario_id is not None:
             request["scenario_id"] = scenario_id
         if generated_world is not None:
             request["generated_world"] = generated_world
         if reward_config is not None:
-            request["reward_config"] = RewardConfig.model_validate(reward_config).model_dump(mode="json")
+            request["reward_config"] = RewardConfig.model_validate(reward_config).model_dump(mode="json", exclude_unset=True)
         if max_steps is not None: request["max_steps"] = max_steps
         request["observation_mode"] = observation_mode
         return self._with_validated_observation(self.client.post("/api/runs", json=request).raise_for_status().json())
@@ -56,7 +61,7 @@ class RustRunClient:
     def observation(self, run_id: str) -> dict: return self._validate_observation(self.client.get(f"/api/runs/{run_id}/observation").raise_for_status().json())
     def replay(self, run_id: str) -> dict: return self.client.get(f"/api/runs/{run_id}/replay").raise_for_status().json()
     def restore(self, replay_id: str) -> dict: return self._with_validated_observation(self.client.post(f"/api/replays/{replay_id}/resume").raise_for_status().json())
-    def record_decision(self, run_id: str, action: ActionRequest, decision_summary: str, provider: str, model: str | None, latency_ms: int, token_usage: dict | None, agent_metadata: dict | None = None) -> dict:
+    def record_decision(self, run_id: str, action: ActionRequest, decision_summary: str, provider: str, model: str | None, latency_ms: float, token_usage: dict | None, agent_metadata: dict | None = None) -> dict:
         return self.client.post(f"/api/runs/{run_id}/decision", json={"action": action.model_dump(exclude_none=True), "decision_summary": decision_summary, "provider": provider, "model": model, "latency_ms": max(0, round(latency_ms)), "token_usage": token_usage, "agent_metadata": agent_metadata}).raise_for_status().json()
     def step(self, run_id: str, action: ActionRequest) -> dict: return self._validate_action_result(self.client.post(f"/api/runs/{run_id}/step",json=action.model_dump(exclude_none=True)).raise_for_status().json())
     def provider_error(self, run_id: str) -> dict: return self.client.post(f"/api/runs/{run_id}/provider-error").raise_for_status().json()
@@ -131,7 +136,7 @@ def run_remote(provider, seed: int, base_url: str="http://127.0.0.1:8080", memor
         if scenario is None:
             raise ValueError("server did not provide scenario metadata")
         provenance = _run_provenance(scenario, world_manifest, effective_reward_config, record_seed, record_observation_mode)
-        records=[]; total_tokens=0; started=time.monotonic()
+        records: list[dict[str, Any]] = []; total_tokens=0; started=time.monotonic()
         # Snapshots are deliberately captured into export-only records, never
         # into ``observation`` or ``AgentContext`` passed to the provider.
         research_snapshot = client.snapshot(run_id) if include_research_snapshots else None

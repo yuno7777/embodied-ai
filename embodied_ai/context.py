@@ -1,5 +1,6 @@
 """Compact, explicitly non-authoritative context for an agent provider."""
 from __future__ import annotations
+
 from dataclasses import dataclass, field
 from typing import Any
 

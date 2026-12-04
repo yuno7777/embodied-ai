@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from .runner import RustRunClient
 from .schemas import ActionRequest
 
-ObservationMode = Literal["minimal", "normal", "rich", "oracle", "noisy"]
-_OBSERVATION_MODES = frozenset(("minimal", "normal", "rich", "oracle", "noisy"))
+ObservationMode = Literal["minimal", "normal", "rich", "oracle", "noisy", "directional_fov", "delayed"]
+_OBSERVATION_MODES = frozenset(("minimal", "normal", "rich", "oracle", "noisy", "directional_fov", "delayed"))
 
 
 @dataclass(frozen=True)
@@ -57,10 +57,15 @@ class EmbodiedEnv:
         )
         self._client = RustRunClient(self.config.server_url)
         self._run_id: str | None = None
+        self._done: bool = False
 
     @property
     def run_id(self) -> str | None:
         return self._run_id
+
+    @property
+    def is_done(self) -> bool:
+        return self._done
 
     def reset(self, *, seed: int = 42, options: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         options = options or {}
@@ -86,6 +91,7 @@ class EmbodiedEnv:
             generated_world["partition"] = world_partition
         created = self._client.create(seed, max_steps, observation_mode, scenario_id, generated_world, reward_config)
         self._run_id = created["run_id"]
+        self._done = False
         observation = created["observation"]
         return observation, {
             "run_id": self._run_id,
@@ -100,10 +106,13 @@ class EmbodiedEnv:
     def step(self, action: ActionRequest | dict[str, Any]) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         if self._run_id is None:
             raise RuntimeError("reset must be called before step")
+        if self._done:
+            raise RuntimeError("episode is already done; call reset before stepping again")
         request = action if isinstance(action, ActionRequest) else ActionRequest.model_validate(action)
         result = self._client.step(self._run_id, request)
         terminal_reason = result.get("terminal_reason")
         done = bool(result.get("done"))
+        self._done = done
         truncated = done and terminal_reason in {"timeout", "time_limit", "client_timeout", "token_budget_exhausted"}
         terminated = done and not truncated
         invalid = any(event.get("type") == "InvalidAction" for event in result.get("events", []))
@@ -122,7 +131,7 @@ class EmbodiedEnv:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "EmbodiedEnv":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_args: object) -> None:

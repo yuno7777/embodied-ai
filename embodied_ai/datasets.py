@@ -1,10 +1,14 @@
 from __future__ import annotations
+
 import json
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
 import pandas as pd
+
 from .schemas import TrajectoryStep, validate_trajectory_record
+
 
 def export_jsonl(records: list[dict[str, Any]], path: Path) -> Path:
     for record in records:
@@ -27,6 +31,77 @@ def export_csv(records: list[dict[str, Any]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(records).to_csv(path, index=False)
     return path
+
+
+class StreamingTrajectoryWriter:
+    """Bounded-memory streaming writer for large JSONL and sharded Parquet datasets.
+
+    Flushes records in fixed-size chunks so long data-collection runs (10k+
+    episodes) do not accumulate unbounded Python dicts in RAM.
+    """
+
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        stem: str = "trajectories",
+        shard_size: int = 1000,
+        write_parquet_shards: bool = True,
+    ) -> None:
+        if shard_size < 1:
+            raise ValueError("shard_size must be >= 1")
+        self.output_dir = output_dir
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.stem = stem
+        self.shard_size = shard_size
+        self.write_parquet_shards = write_parquet_shards
+        self.jsonl_path = self.output_dir / f"{stem}.jsonl"
+        self._jsonl_handle = self.jsonl_path.open("a", encoding="utf-8")
+        self._buffer: list[dict[str, Any]] = []
+        self.total_records = 0
+        self.shard_paths: list[Path] = []
+
+    def write(self, record: dict[str, Any]) -> None:
+        validate_trajectory_record(record)
+        row = (
+            TrajectoryStep.model_validate(record).model_dump(mode="json")
+            if record.get("trajectory_schema_version") == 1
+            else record
+        )
+        self._jsonl_handle.write(json.dumps(row, default=str) + "\n")
+        self._buffer.append(row)
+        self.total_records += 1
+        if len(self._buffer) >= self.shard_size:
+            self.flush()
+
+    def flush(self) -> None:
+        self._jsonl_handle.flush()
+        if not self._buffer:
+            return
+        if self.write_parquet_shards:
+            shard_idx = len(self.shard_paths)
+            shard_path = self.output_dir / f"{self.stem}.part-{shard_idx:05d}.parquet"
+            serialized = [
+                {
+                    key: (json.dumps(val, default=str) if isinstance(val, (dict, list)) else val)
+                    for key, val in row.items()
+                }
+                for row in self._buffer
+            ]
+            pd.DataFrame(serialized).to_parquet(shard_path, index=False)
+            self.shard_paths.append(shard_path)
+        self._buffer.clear()
+
+    def close(self) -> None:
+        self.flush()
+        if not self._jsonl_handle.closed:
+            self._jsonl_handle.close()
+
+    def __enter__(self) -> StreamingTrajectoryWriter:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
 def world_model_transitions(records: list[dict[str, Any]], *, include_privileged_state: bool = False) -> list[dict[str, Any]]:
     """Build ordered `(observation, action, next_observation)` examples.
@@ -103,7 +178,9 @@ def summarize_world_model_dataset(records: list[dict[str, Any]]) -> dict[str, An
     )
     observation_modes = Counter(str(record.get("observation_mode", "unknown")) for record in records)
     policy_state_modes = Counter(str(record.get("policy_state_mode", "unknown")) for record in records)
-    metadata_records = [record.get("agent_metadata") for record in records if isinstance(record.get("agent_metadata"), dict)]
+    metadata_records: list[dict[str, Any]] = [
+        metadata for record in records if isinstance((metadata := record.get("agent_metadata")), dict)
+    ]
     metadata_field_counts = Counter(
         field for metadata in metadata_records for field in metadata if isinstance(field, str)
     )

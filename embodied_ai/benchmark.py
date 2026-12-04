@@ -1,14 +1,17 @@
 from __future__ import annotations
+
 import hashlib
 import json
 import os
-from math import comb
-from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from math import comb
 from pathlib import Path
 from statistics import fmean
-from typing import Any, Mapping
+from typing import Any
+
 from .datasets import export_csv, export_jsonl, export_parquet
 from .experiments import ExperimentManifest
 from .providers import CautiousProvider, ExplorerProvider, GeminiProvider, MockReasoningProvider, RandomValidProvider, ScriptedProvider
@@ -31,7 +34,7 @@ class SeedPartition:
             raise ValueError("partition seeds must be unique")
 
     @classmethod
-    def from_range(cls, name: str, start: int, stop: int) -> "SeedPartition":
+    def from_range(cls, name: str, start: int, stop: int) -> SeedPartition:
         """Create an explicit partition from a half-open deterministic seed range."""
         return cls(name=name, seeds=tuple(range(start, stop)))
 
@@ -313,7 +316,7 @@ def evaluate_generalization_remote(
             generated_world["config"] = dict(selected_config)
         if built_in_world_partition(seed) == partition:
             generated_world["partition"] = partition
-        run_kwargs = {"generated_world": generated_world}
+        run_kwargs: dict[str, Any] = {"generated_world": generated_world}
         if observation_mode != "normal":
             run_kwargs["observation_mode"] = observation_mode
         result = run_remote(provider_for(provider_name, seed, effective_model), seed, base_url, **run_kwargs)
@@ -379,7 +382,8 @@ def provider_for(name: str, seed: int, model: str | None = None):
         raise ValueError(f"Unknown benchmark provider: {name}") from error
 
 def benchmark_slices(trajectories: list[dict]) -> tuple[list[dict], list[dict]]:
-    events, decisions = [], []
+    events: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
     for record in trajectories:
         common = {key: record[key] for key in ("run_id", "scenario_id", "scenario_version", "seed", "step", "provider", "model")}
         decisions.append({**common, "chosen_action": json.dumps(record["chosen_action"]), "decision_summary": record["decision_summary"], "action_valid": record["action_valid"], "latency_ms": record["latency_ms"], "step_latency_ms": record.get("step_latency_ms"), "control_elapsed_ms": record.get("control_elapsed_ms"), "provider_attempts": record.get("provider_attempts",1), "token_usage": json.dumps(record["token_usage"])})
@@ -401,7 +405,7 @@ def benchmark_remote(runs: int, seed_start: int, output: Path, base_url: str, pr
         simulation_latency_us = control.get("simulation_latency_us", []) if isinstance(control, dict) else []
         simulation_latency_us = [latency for latency in simulation_latency_us if isinstance(latency, (int, float)) and latency >= 0]
         final_metrics=result.records[-1].get("metrics",{}) if result.records else {}
-        step_latencies=[record.get("step_latency_ms") for record in result.records if isinstance(record.get("step_latency_ms"),(int,float))]
+        step_latencies: list[float] = [float(val) for record in result.records if isinstance((val := record.get("step_latency_ms")), (int, float))]
         elapsed=result.records[-1].get("control_elapsed_ms") if result.records else None
         row={"run_id":result.run_id,"seed":seed_start+index,"scenario_id":"survival_room","provider":provider.name,"outcome":result.terminal_reason,"steps":result.steps,"score":final_metrics.get("normalized_score",100 if result.terminal_reason=="escaped" else 0),"initialization_latency_ms":result.initialization_latency_ms,"mean_step_latency_ms":sum(step_latencies)/len(step_latencies) if step_latencies else None,"control_elapsed_ms":elapsed,"simulation_latency_us":sum(simulation_latency_us),"simulation_steps_per_second":result.steps/(sum(simulation_latency_us)/1_000_000) if simulation_latency_us and sum(simulation_latency_us)>0 else None}
         return row,result.records
@@ -597,7 +601,7 @@ def compare_generalization_reports(left: dict[str, Any], right: dict[str, Any]) 
         if left.get(field) != right.get(field):
             raise ValueError(f"generalization reports must match {field}")
     expected = {"train", "validation", "test"}
-    left_partitions, right_partitions = left.get("partitions"), right.get("partitions")
+    left_partitions, right_partitions = left["partitions"], right["partitions"]
     metrics = ("success_rate", "mean_episode_reward", "mean_episode_length", "invalid_action_rate", "mean_exploration_coverage", "mean_resource_efficiency", "steps_per_second")
     def delta(left_value: Any, right_value: Any) -> float | None:
         return right_value - left_value if isinstance(left_value, (int, float)) and isinstance(right_value, (int, float)) else None

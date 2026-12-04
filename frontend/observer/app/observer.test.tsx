@@ -88,6 +88,9 @@ describe("Observer", () => {
     expect(screen.getByText("The body waited.")).toBeInTheDocument();
     expect(screen.getByText("Pausing to assess the room.")).toBeInTheDocument();
     expect(screen.getByText(/POLICY TELEMETRY.*confidence 0.8.*planner astar/)).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Policy confidence" })).toHaveAttribute("aria-valuenow", "80");
+    expect(screen.getByText("CONF 80%")).toBeInTheDocument();
+    expect(screen.getByText("PLANNER astar")).toBeInTheDocument();
     expect(screen.getAllByRole("listitem")[0]).toHaveTextContent("visible_door");
   });
 

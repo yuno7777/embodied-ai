@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import os
 import threading
-import mimetypes
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -190,7 +190,7 @@ def make_handler(manager: AgentRunManager):
             self.end_headers()
             self.wfile.write(content)
 
-        def do_OPTIONS(self) -> None:  # noqa: N802
+        def do_OPTIONS(self) -> None:
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -200,7 +200,7 @@ def make_handler(manager: AgentRunManager):
                 self.send_header("Vary", "Origin")
             self.end_headers()
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if self.path == "/health":
                 self._send(HTTPStatus.OK, {"status": "ok"})
                 return
@@ -220,7 +220,7 @@ def make_handler(manager: AgentRunManager):
                 return
             self._send(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if self.path != "/api/agent-runs":
                 self._send(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
                 return
