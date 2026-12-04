@@ -117,6 +117,28 @@ def build_cnn_gru_ppo(config: CNNGRUPPOConfig) -> Any:
     return TorchPolicyBundle()
 
 
+def load_cnn_gru_ppo(path: Path, *, device: str = "auto") -> Any:
+    """Restore a saved CNN+GRU PPO policy bundle (weights, optimizer, scaler, RNG state)."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError as error:
+        raise RuntimeError('PyTorch is required for load_cnn_gru_ppo; install via `pip install -e ".[ml]"`') from error
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    cfg_dict = dict(payload["config"])
+    if device != "auto":
+        cfg_dict["device"] = device
+    bundle = build_cnn_gru_ppo(CNNGRUPPOConfig(**cfg_dict))
+    bundle.model.load_state_dict(payload["model_state"])
+    bundle.optimizer.load_state_dict(payload["optimizer_state"])
+    if "scaler_state" in payload:
+        bundle.scaler.load_state_dict(payload["scaler_state"])
+    if "torch_rng" in payload:
+        torch.set_rng_state(payload["torch_rng"])
+    if "numpy_rng" in payload:
+        np.random.set_state(payload["numpy_rng"])
+    return bundle
+
+
 def train_cnn_gru_ppo(
     env_factory: Any,
     bundle: Any,

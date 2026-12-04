@@ -27,6 +27,7 @@ from .environment import EmbodiedEnv, EmbodiedEnvConfig
 from .evaluator import evaluate_policy
 from .experiment_config import load_training_config, snapshot_training_config
 from .experiments import ExperimentManifest, audit_experiment_manifest, load_experiment_manifest, reconcile_manifest_provenance
+from .hierarchical import HierarchicalController
 from .learning import (
     MLPQConfig,
     MLPQPolicy,
@@ -39,26 +40,39 @@ from .learning import (
     train_tabular_q,
 )
 from .observation_encoder import ObservationEncoder, ObservationEncoderConfig
-from .offline_rl import BehaviorCloningPolicy, IQLPolicy, train_iql
+from .offline_rl import (
+    BehaviorCloningPolicy,
+    DecisionTransformerPolicy,
+    IQLPolicy,
+    train_decision_transformer,
+    train_iql,
+)
 from .ood import run_ood_matrix
 from .paths import ROOT
 from .ppo import MaskedPPOConfig, MaskedPPOPolicy, train_masked_ppo
 from .providers import CautiousProvider, ExplorerProvider, GeminiProvider, MockReasoningProvider, RandomValidProvider, ScriptedProvider
-from .registry import list_experiments, prune_old_runs
+from .registry import ExperimentIndexDB, list_experiments, prune_old_runs
 from .rollout_renderer import render_replay_to_animated_svg, render_replay_to_svg
 from .runner import run_remote
 from .schemas import RewardConfig
 from .slam_memory import EgocentricSLAMConfig, EgocentricSLAMMemory
 from .study import run_multi_seed_study
+from .world_model import LinearWorldModel, MPCWorldModelPlanner
 
 
 def provider_for(name: str, seed: int, model: str | None = None):
+    def _build_mpc():
+        enc = ObservationEncoder(ObservationEncoderConfig())
+        return MPCWorldModelPlanner(LinearWorldModel(obs_dim=enc.feature_dim), encoder=enc, seed=seed)
+
     providers = {
         "scripted": ScriptedProvider,
         "mock_reasoning": MockReasoningProvider,
         "random_valid": lambda: RandomValidProvider(seed),
         "cautious": CautiousProvider,
         "explorer": ExplorerProvider,
+        "hierarchical": lambda: HierarchicalController(CautiousProvider()),
+        "mpc": _build_mpc,
         "gemini": lambda: GeminiProvider(model=model),
     }
     try:
@@ -68,19 +82,20 @@ def provider_for(name: str, seed: int, model: str | None = None):
 
 def main():
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True)
-    provider_choices=['scripted','mock_reasoning','random_valid','cautious','explorer','gemini']
-    a=sub.add_parser('run'); source=a.add_mutually_exclusive_group(); source.add_argument('--scenario',default=None); source.add_argument('--generated-world-seed',type=int); a.add_argument('--generator-config',type=Path); a.add_argument('--reward-config',type=Path,help='JSON file containing a complete authoritative reward profile.'); a.add_argument('--seed',type=int,default=42); a.add_argument('--provider',choices=provider_choices,default='scripted'); a.add_argument('--model'); a.add_argument('--max-steps',type=int); a.add_argument('--max-wall-seconds',type=float); a.add_argument('--max-total-tokens',type=int); resume=a.add_mutually_exclusive_group(); resume.add_argument('--resume-run-id'); resume.add_argument('--restore-replay-id'); a.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); a.add_argument('--include-research-snapshots',action='store_true',help='Export privileged before/after snapshots for offline world-model research. Never sends them to the provider.'); a.add_argument('--output',type=Path); a.add_argument('--memory-mode',choices=['none','recent'],default='recent'); a.add_argument('--server-url')
+    provider_choices=['scripted','mock_reasoning','random_valid','cautious','explorer','hierarchical','mpc','gemini']
+    obs_mode_choices=['minimal','normal','rich','oracle','noisy','directional_fov','delayed']
+    a=sub.add_parser('run'); source=a.add_mutually_exclusive_group(); source.add_argument('--scenario',default=None); source.add_argument('--generated-world-seed',type=int); a.add_argument('--generator-config',type=Path); a.add_argument('--reward-config',type=Path,help='JSON file containing a complete authoritative reward profile.'); a.add_argument('--seed',type=int,default=42); a.add_argument('--provider',choices=provider_choices,default='scripted'); a.add_argument('--model'); a.add_argument('--max-steps',type=int); a.add_argument('--max-wall-seconds',type=float); a.add_argument('--max-total-tokens',type=int); resume=a.add_mutually_exclusive_group(); resume.add_argument('--resume-run-id'); resume.add_argument('--restore-replay-id'); a.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); a.add_argument('--include-research-snapshots',action='store_true',help='Export privileged before/after snapshots for offline world-model research. Never sends them to the provider.'); a.add_argument('--output',type=Path); a.add_argument('--memory-mode',choices=['none','recent'],default='recent'); a.add_argument('--server-url')
     a.add_argument('--memory-window',type=int,default=5,choices=range(1,101),metavar='1..100'); a.add_argument('--policy-state-mode',choices=['reset','preserve'],default='reset',help='Reset policy-local state before this run, or preserve it for an explicitly labeled continual-memory experiment.')
     b=sub.add_parser('benchmark'); b.add_argument('--scenario',default='survival_room'); b.add_argument('--provider',choices=provider_choices,default='scripted'); b.add_argument('--runs',type=int,default=5); b.add_argument('--seed-start',type=int,default=1000); b.add_argument('--concurrency',type=int,default=1); b.add_argument('--output',type=Path,default=ROOT/'data'/'exports'); b.add_argument('--server-url')
     scale=sub.add_parser('benchmark-scale'); scale.add_argument('--provider',choices=provider_choices,default='scripted'); scale.add_argument('--runs',type=int,default=5); scale.add_argument('--seed-start',type=int,default=1000); scale.add_argument('--workers',default='1,8,32,64'); scale.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'parallel-scaling'); scale.add_argument('--server-url')
-    generalize=sub.add_parser('generalize'); generalize.add_argument('--provider',choices=provider_choices,default='scripted'); generalize.add_argument('--model',help='Provider model identifier, used by Gemini and persisted in the report.'); generalize.add_argument('--train-start',type=int,default=0); generalize.add_argument('--train-count',type=int,default=5); generalize.add_argument('--validation-start',type=int,default=8_000); generalize.add_argument('--validation-count',type=int,default=2); generalize.add_argument('--test-start',type=int,default=9_000); generalize.add_argument('--test-count',type=int,default=2); generalize.add_argument('--concurrency',type=int,default=1); generalize.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); generalize.add_argument('--generator-config',type=Path); generalize.add_argument('--train-generator-config',type=Path); generalize.add_argument('--validation-generator-config',type=Path); generalize.add_argument('--test-generator-config',type=Path); generalize.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'generalization'); generalize.add_argument('--server-url')
-    train_q=sub.add_parser('train-tabular'); train_q.add_argument('--seed-start',type=int,default=0); train_q.add_argument('--episodes',type=int,default=20); train_q.add_argument('--max-steps',type=int,default=128); train_q.add_argument('--learning-rate',type=float,default=.2); train_q.add_argument('--discount',type=float,default=.95); train_q.add_argument('--epsilon',type=float,default=.2); train_q.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); train_q.add_argument('--generator-config',type=Path); train_q.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q.json'); train_q.add_argument('--server-url')
-    eval_q=sub.add_parser('evaluate-tabular'); eval_q.add_argument('--checkpoint',type=Path,required=True); eval_q.add_argument('--seed-start',type=int,default=9000); eval_q.add_argument('--episodes',type=int,default=10); eval_q.add_argument('--max-steps',type=int,default=128); eval_q.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); eval_q.add_argument('--generator-config',type=Path); eval_q.add_argument('--server-url')
-    tabular_generalize=sub.add_parser('generalize-tabular'); tabular_generalize.add_argument('--train-start',type=int,default=0); tabular_generalize.add_argument('--train-count',type=int,default=20); tabular_generalize.add_argument('--validation-start',type=int,default=8_000); tabular_generalize.add_argument('--validation-count',type=int,default=10); tabular_generalize.add_argument('--test-start',type=int,default=9_000); tabular_generalize.add_argument('--test-count',type=int,default=10); tabular_generalize.add_argument('--max-steps',type=int,default=128); tabular_generalize.add_argument('--learning-rate',type=float,default=.2); tabular_generalize.add_argument('--discount',type=float,default=.95); tabular_generalize.add_argument('--epsilon',type=float,default=.2); tabular_generalize.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); tabular_generalize.add_argument('--generator-config',type=Path); tabular_generalize.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q_generalization.json'); tabular_generalize.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'tabular-generalization'); tabular_generalize.add_argument('--server-url')
+    generalize=sub.add_parser('generalize'); generalize.add_argument('--provider',choices=provider_choices,default='scripted'); generalize.add_argument('--model',help='Provider model identifier, used by Gemini and persisted in the report.'); generalize.add_argument('--train-start',type=int,default=0); generalize.add_argument('--train-count',type=int,default=5); generalize.add_argument('--validation-start',type=int,default=8_000); generalize.add_argument('--validation-count',type=int,default=2); generalize.add_argument('--test-start',type=int,default=9_000); generalize.add_argument('--test-count',type=int,default=2); generalize.add_argument('--concurrency',type=int,default=1); generalize.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); generalize.add_argument('--generator-config',type=Path); generalize.add_argument('--train-generator-config',type=Path); generalize.add_argument('--validation-generator-config',type=Path); generalize.add_argument('--test-generator-config',type=Path); generalize.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'generalization'); generalize.add_argument('--server-url')
+    train_q=sub.add_parser('train-tabular'); train_q.add_argument('--seed-start',type=int,default=0); train_q.add_argument('--episodes',type=int,default=20); train_q.add_argument('--max-steps',type=int,default=128); train_q.add_argument('--learning-rate',type=float,default=.2); train_q.add_argument('--discount',type=float,default=.95); train_q.add_argument('--epsilon',type=float,default=.2); train_q.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); train_q.add_argument('--generator-config',type=Path); train_q.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q.json'); train_q.add_argument('--server-url')
+    eval_q=sub.add_parser('evaluate-tabular'); eval_q.add_argument('--checkpoint',type=Path,required=True); eval_q.add_argument('--seed-start',type=int,default=9000); eval_q.add_argument('--episodes',type=int,default=10); eval_q.add_argument('--max-steps',type=int,default=128); eval_q.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); eval_q.add_argument('--generator-config',type=Path); eval_q.add_argument('--server-url')
+    tabular_generalize=sub.add_parser('generalize-tabular'); tabular_generalize.add_argument('--train-start',type=int,default=0); tabular_generalize.add_argument('--train-count',type=int,default=20); tabular_generalize.add_argument('--validation-start',type=int,default=8_000); tabular_generalize.add_argument('--validation-count',type=int,default=10); tabular_generalize.add_argument('--test-start',type=int,default=9_000); tabular_generalize.add_argument('--test-count',type=int,default=10); tabular_generalize.add_argument('--max-steps',type=int,default=128); tabular_generalize.add_argument('--learning-rate',type=float,default=.2); tabular_generalize.add_argument('--discount',type=float,default=.95); tabular_generalize.add_argument('--epsilon',type=float,default=.2); tabular_generalize.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); tabular_generalize.add_argument('--generator-config',type=Path); tabular_generalize.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'tabular_q_generalization.json'); tabular_generalize.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'tabular-generalization'); tabular_generalize.add_argument('--server-url')
     train_mlp=sub.add_parser('train-mlp'); train_mlp.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/mlp-q-v1.json).'); train_mlp.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_mlp.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'mlp_q.json'); train_mlp.add_argument('--server-url')
     train_dqn_p=sub.add_parser('train-dqn'); train_dqn_p.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/dueling-dqn-v1.json).'); train_dqn_p.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_dqn_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'dueling_dqn.json'); train_dqn_p.add_argument('--server-url')
     train_ppo_p=sub.add_parser('train-ppo'); train_ppo_p.add_argument('--config',type=Path,help='JSON experiment config file (e.g., configs/experiments/masked-ppo-v1.json).'); train_ppo_p.add_argument('--override',action='append',default=[],help='Override config field as key=value (repeatable).'); train_ppo_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'masked_ppo.json'); train_ppo_p.add_argument('--server-url')
-    eval_p=sub.add_parser('eval-policy'); eval_source=eval_p.add_mutually_exclusive_group(required=True); eval_source.add_argument('--checkpoint',type=Path,help='Path to a saved tabular_q, mlp_q, dueling_dqn, or masked_ppo checkpoint.'); eval_source.add_argument('--provider',choices=provider_choices,help='Built-in deterministic or model provider.'); eval_p.add_argument('--seed-start',type=int,default=9000); eval_p.add_argument('--episodes',type=int,default=10); eval_p.add_argument('--max-steps',type=int,default=128); eval_p.add_argument('--observation-mode',choices=['minimal','normal','rich','oracle','noisy'],default='normal'); eval_p.add_argument('--grid-radius',type=int,default=3); eval_p.add_argument('--num-frames',type=int,default=1); eval_p.add_argument('--use-slam-memory',action='store_true'); eval_p.add_argument('--slam-radius',type=int,default=5); eval_p.add_argument('--generator-config',type=Path); eval_p.add_argument('--export-trajectories',type=Path); eval_p.add_argument('--output',type=Path); eval_p.add_argument('--server-url')
+    eval_p=sub.add_parser('eval-policy'); eval_source=eval_p.add_mutually_exclusive_group(required=True); eval_source.add_argument('--checkpoint',type=Path,help='Path to a saved tabular_q, mlp_q, dueling_dqn, masked_ppo, bc, iql, or decision_transformer checkpoint.'); eval_source.add_argument('--provider',choices=provider_choices,help='Built-in deterministic, planner, hierarchical, or model provider.'); eval_p.add_argument('--seed-start',type=int,default=9000); eval_p.add_argument('--episodes',type=int,default=10); eval_p.add_argument('--max-steps',type=int,default=128); eval_p.add_argument('--observation-mode',choices=obs_mode_choices,default='normal'); eval_p.add_argument('--grid-radius',type=int,default=3); eval_p.add_argument('--num-frames',type=int,default=1); eval_p.add_argument('--use-slam-memory',action='store_true'); eval_p.add_argument('--slam-radius',type=int,default=5); eval_p.add_argument('--target-return',type=float,default=50.0,help='Return-to-go prompt used for Decision Transformer checkpoints.'); eval_p.add_argument('--generator-config',type=Path); eval_p.add_argument('--export-trajectories',type=Path); eval_p.add_argument('--output',type=Path); eval_p.add_argument('--server-url')
     c=sub.add_parser('analyze'); c.add_argument('--trajectory',type=Path,required=True); c.add_argument('--output',type=Path)
     d=sub.add_parser('compare'); d.add_argument('--left',type=Path,required=True); d.add_argument('--right',type=Path,required=True); d.add_argument('--output',type=Path)
     generalization_compare=sub.add_parser('compare-generalization'); generalization_compare.add_argument('--left',type=Path,required=True); generalization_compare.add_argument('--right',type=Path,required=True); generalization_compare.add_argument('--output',type=Path)
@@ -93,7 +108,9 @@ def main():
     study_p=sub.add_parser('study'); study_p.add_argument('--config',type=Path,required=True,help='JSON experiment config file.'); study_p.add_argument('--override',action='append',default=[]); study_p.add_argument('--policy-seeds',default='0,1,2',help='Comma-separated training policy seeds.'); study_p.add_argument('--eval-seed-start',type=int,default=9000); study_p.add_argument('--eval-episodes',type=int,default=10); study_p.add_argument('--eval-checkpoints',type=int,default=1); study_p.add_argument('--reward-config',type=Path); study_p.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'study'); study_p.add_argument('--server-url')
     render_p=sub.add_parser('render-replay'); render_p.add_argument('--replay',type=Path,required=True); render_p.add_argument('--output',type=Path,required=True); render_p.add_argument('--cell-px',type=int,default=32); render_p.add_argument('--animated',action='store_true'); render_p.add_argument('--fps',type=float,default=4.0)
     iql_p=sub.add_parser('train-iql'); iql_p.add_argument('--trajectory',type=Path,required=True); iql_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'iql.json'); iql_p.add_argument('--epochs',type=int,default=10); iql_p.add_argument('--batch-size',type=int,default=32); iql_p.add_argument('--learning-rate',type=float,default=1e-3); iql_p.add_argument('--expectile-tau',type=float,default=0.7); iql_p.add_argument('--seed',type=int,default=0)
+    dt_p=sub.add_parser('train-dt'); dt_p.add_argument('--trajectory',type=Path,required=True); dt_p.add_argument('--checkpoint',type=Path,default=ROOT/'data'/'checkpoints'/'decision_transformer.json'); dt_p.add_argument('--context-len',type=int,default=4); dt_p.add_argument('--embed-dim',type=int,default=32); dt_p.add_argument('--epochs',type=int,default=10); dt_p.add_argument('--batch-size',type=int,default=16); dt_p.add_argument('--learning-rate',type=float,default=2e-3); dt_p.add_argument('--seed',type=int,default=0)
     list_exp=sub.add_parser('list-experiments'); list_exp.add_argument('--root',type=Path,default=ROOT/'data')
+    index_exp=sub.add_parser('index-experiments'); index_exp.add_argument('--root',type=Path,default=ROOT/'data'); index_exp.add_argument('--db',type=Path,default=ROOT/'data'/'experiment_index.sqlite'); index_exp.add_argument('--provider'); index_exp.add_argument('--observation-mode'); index_exp.add_argument('--algorithm')
     prune_p=sub.add_parser('prune-runs'); prune_p.add_argument('--runs-dir',type=Path,default=ROOT/'data'/'runs'); prune_p.add_argument('--keep-latest',type=int,default=20); prune_p.add_argument('--apply',action='store_true',help='Actually delete files (default is dry-run).')
     ood_p=sub.add_parser('ood-matrix'); ood_src=ood_p.add_mutually_exclusive_group(required=True); ood_src.add_argument('--checkpoint',type=Path); ood_src.add_argument('--provider',choices=provider_choices); ood_p.add_argument('--seed-start',type=int,default=9000); ood_p.add_argument('--episodes',type=int,default=5); ood_p.add_argument('--max-steps',type=int,default=128); ood_p.add_argument('--grid-radius',type=int,default=3); ood_p.add_argument('--num-frames',type=int,default=1); ood_p.add_argument('--use-slam-memory',action='store_true'); ood_p.add_argument('--slam-radius',type=int,default=5); ood_p.add_argument('--output',type=Path,default=ROOT/'data'/'exports'/'ood-matrix'); ood_p.add_argument('--server-url')
     args=p.parse_args()
@@ -288,12 +305,21 @@ def main():
                 elif algo == 'masked_ppo':
                     eval_policy=MaskedPPOPolicy.load(args.checkpoint)
                     encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'behavior_cloning':
+                    eval_policy=BehaviorCloningPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'iql':
+                    eval_policy=IQLPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'decision_transformer':
+                    eval_policy=DecisionTransformerPolicy.load(args.checkpoint)
+                    encoder_for_eval=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
                 else:
                     eval_policy=TabularQPolicy.load(args.checkpoint)
             else:
                 eval_policy=provider_for(args.provider, args.seed_start)
             seeds=list(range(args.seed_start, args.seed_start+args.episodes))
-            report=evaluate_policy(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=args.observation_mode)),eval_policy,seeds,max_steps=args.max_steps,encoder=encoder_for_eval,num_frames=args.num_frames,use_slam_memory=args.use_slam_memory,slam_radius=args.slam_radius,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}},export_trajectories_path=args.export_trajectories)
+            report=evaluate_policy(lambda: EmbodiedEnv(EmbodiedEnvConfig(server_url=args.server_url, observation_mode=args.observation_mode)),eval_policy,seeds,max_steps=args.max_steps,encoder=encoder_for_eval,num_frames=args.num_frames,use_slam_memory=args.use_slam_memory,slam_radius=args.slam_radius,target_return=args.target_return,reset_options_for_seed=lambda seed: {"generated_world":{"seed":seed, **({"config":generator_config} if generator_config is not None else {})}},export_trajectories_path=args.export_trajectories)
         except (OSError, ValueError, json.JSONDecodeError) as error:
             p.error(str(error))
         if args.output: args.output.parent.mkdir(parents=True,exist_ok=True); args.output.write_text(json.dumps(report,indent=2,sort_keys=True)+'\n',encoding='utf-8')
@@ -401,8 +427,24 @@ def main():
         except (OSError, ValueError, json.JSONDecodeError) as error:
             p.error(str(error))
         print(json.dumps({"policy":"iql","checkpoint":str(saved_iql),"checkpoint_fingerprint":checkpoint_fingerprint(saved_iql),"train_stats":iql_stats},indent=2))
+    elif args.cmd=='train-dt':
+        try:
+            dt_policy, dt_stats=train_decision_transformer(load_jsonl(args.trajectory), context_len=args.context_len, embed_dim=args.embed_dim, epochs=args.epochs, batch_size=args.batch_size, learning_rate=args.learning_rate, seed=args.seed)
+            saved_dt=dt_policy.save(args.checkpoint)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            p.error(str(error))
+        print(json.dumps({"policy":"decision_transformer","checkpoint":str(saved_dt),"checkpoint_fingerprint":checkpoint_fingerprint(saved_dt),"train_stats":dt_stats},indent=2))
     elif args.cmd=='list-experiments':
         print(json.dumps({"root":str(args.root),"experiments":list_experiments(args.root)},indent=2))
+    elif args.cmd=='index-experiments':
+        db=ExperimentIndexDB(args.db)
+        indexed=db.index_directory(args.root)
+        print(json.dumps({
+            "db": str(args.db),
+            "indexed": indexed,
+            "experiments": db.query_experiments(provider=args.provider, observation_mode=args.observation_mode),
+            "studies": db.query_studies(algorithm=args.algorithm),
+        }, indent=2))
     elif args.cmd=='prune-runs':
         try:
             print(json.dumps(prune_old_runs(args.runs_dir, keep_latest=args.keep_latest, dry_run=not args.apply),indent=2))
@@ -426,6 +468,8 @@ def main():
                     ood_policy=BehaviorCloningPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
                 elif algo == 'iql':
                     ood_policy=IQLPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
+                elif algo == 'decision_transformer':
+                    ood_policy=DecisionTransformerPolicy.load(args.checkpoint); ood_encoder=ObservationEncoder(ObservationEncoderConfig(grid_radius=args.grid_radius))
                 else:
                     ood_policy=TabularQPolicy.load(args.checkpoint)
             else:

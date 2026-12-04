@@ -490,6 +490,8 @@ def train_dueling_dqn_vec(
     per_alpha: float = 0.6,
     per_beta_start: float = 0.4,
     per_beta_end: float = 1.0,
+    n_step: int = 1,
+    intrinsic_reward_coef: float = 0.0,
     reset_options_for_seed: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, float]:
     """Vectorized Double/Dueling DQN trainer stepping N environments in parallel."""
@@ -506,6 +508,7 @@ def train_dueling_dqn_vec(
             reward_clip=reward_clip,
             use_slam_memory=use_slam_memory,
             slam_radius=slam_radius,
+            intrinsic_reward_coef=intrinsic_reward_coef,
         )
 
     probe = _make_wrapped()
@@ -522,6 +525,10 @@ def train_dueling_dqn_vec(
         beta_start=per_beta_start,
         beta_end=per_beta_end,
     )
+    accumulators = [
+        NStepTransitionAccumulator(buffer, n_step=n_step, discount=policy.config.discount)
+        for _ in range(num_envs)
+    ]
     losses: list[float] = []
     completed_episodes = 0
     steps_done = 0
@@ -534,14 +541,16 @@ def train_dueling_dqn_vec(
 
         while steps_done < total_env_steps:
             # Batched forward pass across all N envs
-            q_batch = policy.forward(encoded_batch)
+            if policy.config.noisy_net:
+                policy.reset_noise()
+            q_batch = policy.forward(encoded_batch, noisy=policy.config.noisy_net)
             action_indices: list[int] = []
             action_reqs: list[ActionRequest | dict[str, Any]] = []
             for i in range(num_envs):
                 valid = np.flatnonzero(mask_batch[i] > 0.5)
                 if valid.size == 0:
                     idx = 5
-                elif float(policy.rng.random()) < policy.current_epsilon:
+                elif not policy.config.noisy_net and float(policy.rng.random()) < policy.current_epsilon:
                     idx = int(policy.rng.choice(valid))
                 else:
                     masked_q = np.where(mask_batch[i] > 0.5, q_batch[i], -np.inf)
@@ -572,12 +581,13 @@ def train_dueling_dqn_vec(
                     if isinstance(term_info, dict) and "action_mask" in term_info
                     else next_mask_batch[i]
                 )
-                buffer.add(
+                accumulators[i].add(
                     observation=encoded_batch[i],
                     action=action_indices[i],
                     reward=float(rewards[i]),
                     next_observation=trans_next_obs,
                     terminated=bool(terminated[i]),
+                    truncated=bool(truncated[i]),
                     next_action_mask=trans_next_mask,
                 )
 

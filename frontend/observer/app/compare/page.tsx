@@ -224,13 +224,14 @@ export default function CompareReplaysPage() {
     <main className="benchmark-page">
       <header>
         <div>
-          <p>RESEARCH DIAGNOSTICS / V2.2</p>
+          <p>RESEARCH DIAGNOSTICS / V2.3</p>
           <h1>Side-by-side replay diff</h1>
         </div>
-        <div style={{ display: "flex", gap: "1rem" }}>
-          <Link href="/benchmarks">Benchmarks</Link>
+        <nav className="nav-links" aria-label="Primary">
           <Link href="/">Observer</Link>
-        </div>
+          <Link href="/benchmarks">Benchmarks</Link>
+          <Link href="/worlds">World studio</Link>
+        </nav>
       </header>
 
       <section>

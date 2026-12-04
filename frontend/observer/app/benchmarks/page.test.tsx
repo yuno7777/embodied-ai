@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import BenchmarksPage from "./page";
+import BenchmarksPage, { buildRunsCsv } from "./page";
 
 const summary = { total_runs: 2, completed_runs: 2, escaped_runs: 1, success_rate: .5, mean_steps: 6, mean_simulated_time: 7, mean_normalized_score: 60, mean_final_health: 90, mean_invalid_actions: .5, mean_hazard_damage: 2, total_provider_calls: 12, mean_provider_latency_ms: 4, total_input_tokens: 100, total_output_tokens: 20 };
 const first = { run_id: "aaaaaaaa-1", step: 5, done: true, terminal_reason: "escaped", agent: { health: 100 }, metrics: { normalized_score: 80, invalid_actions: 0, hazard_damage_taken: 0 } };
@@ -54,6 +54,10 @@ it("compares two authoritative completed runs and displays RL study and OOD repo
   expect(screen.getByText("STEPS Δ 2.0")).toBeInTheDocument();
   await waitFor(() => expect(screen.getByText(/RETURN IQM -61\.00/i)).toBeInTheDocument());
   expect(screen.getByRole("img", { name: /Learning curve for dueling-dqn-v1/i })).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Curve metric"), { target: { value: "success_rate" } });
+  expect(screen.getByText("50%")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Export CSV" })).not.toBeDisabled();
+  expect(buildRunsCsv([first, second])).toContain("aaaaaaaa-1,5,true,escaped,100,80.00,0,0");
   expect(screen.getByText(/in_distribution: -60\.0/i)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Right run"), { target: { value: first.run_id } });
   expect(screen.getByText("SCORE Δ 0.0")).toBeInTheDocument();

@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from embodied_ai.environment import EmbodiedEnv, EmbodiedEnvConfig
 from embodied_ai.fast_env import FastEmbodiedEnv, FastVecEnv, has_sim_py

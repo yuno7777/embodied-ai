@@ -235,6 +235,7 @@ impl WorldGenerator {
         }
         room_spans.push((room_start, width - 2));
         let use_multi_key = self.config.multi_key_chain && !divider_xs.is_empty();
+        let use_three_stage = use_multi_key && room_spans.len() >= 4;
         let spawn = random_position_in_span(&mut rng, room_spans[0], height);
         let service_key_position = if use_multi_key {
             Some(loop {
@@ -246,14 +247,29 @@ impl WorldGenerator {
         } else {
             None
         };
-        let key_room = if use_multi_key {
+        let vault_key_position = if use_three_stage {
+            Some(loop {
+                let position = random_position_in_span(&mut rng, room_spans[1], height);
+                if position != spawn && Some(position) != service_key_position {
+                    break position;
+                }
+            })
+        } else {
+            None
+        };
+        let key_room = if use_three_stage {
+            rng.random_range(2..room_spans.len())
+        } else if use_multi_key {
             rng.random_range(1..room_spans.len())
         } else {
             rng.random_range(0..room_spans.len())
         };
         let key_position = loop {
             let position = random_position_in_span(&mut rng, room_spans[key_room], height);
-            if position != spawn && Some(position) != service_key_position {
+            if position != spawn
+                && Some(position) != service_key_position
+                && Some(position) != vault_key_position
+            {
                 break position;
             }
         };
@@ -262,6 +278,7 @@ impl WorldGenerator {
             if position != spawn
                 && position != key_position
                 && Some(position) != service_key_position
+                && Some(position) != vault_key_position
             {
                 break position;
             }
@@ -274,6 +291,7 @@ impl WorldGenerator {
             if position != spawn
                 && position != key_position
                 && Some(position) != service_key_position
+                && Some(position) != vault_key_position
                 && position != supply_position
                 && position.y != middle_y
                 && !divider_xs.contains(&position.x)
@@ -291,6 +309,7 @@ impl WorldGenerator {
             if position != spawn
                 && position != key_position
                 && Some(position) != service_key_position
+                && Some(position) != vault_key_position
                 && position != supply_position
                 && position != hazard_position
             {
@@ -306,6 +325,7 @@ impl WorldGenerator {
             if position != spawn
                 && position != key_position
                 && Some(position) != service_key_position
+                && Some(position) != vault_key_position
                 && position != supply_position
                 && position != hazard_position
                 && position != water_position
@@ -349,6 +369,18 @@ impl WorldGenerator {
                         locked: true,
                         open: false,
                         key_id: Some("service_key".into()),
+                        is_exit: false,
+                    }
+                } else if use_three_stage && index == 1 {
+                    Door {
+                        id: "vault_door".into(),
+                        position: Pos {
+                            x: *divider_x,
+                            y: middle_y,
+                        },
+                        locked: true,
+                        open: false,
+                        key_id: Some("vault_key".into()),
                         is_exit: false,
                     }
                 } else {
@@ -449,7 +481,43 @@ impl WorldGenerator {
                 cures_status_effects: vec![],
             });
         }
-        let goal = if use_multi_key {
+        if let Some(vk_pos) = vault_key_position {
+            items.push(Item {
+                id: "vault_key".into(),
+                name: "Vault key".into(),
+                kind: "key".into(),
+                position: vk_pos,
+                energy: 0,
+                hydration: 0,
+                health: 0,
+                consumable: false,
+                weight: 1,
+                vision_bonus: 0,
+                cures_status_effects: vec![],
+            });
+        }
+        let npc_inventory = if use_multi_key {
+            items.push(Item {
+                id: "medkit".into(),
+                name: "Field medkit".into(),
+                kind: "medical".into(),
+                position: npc_position,
+                energy: 10,
+                hydration: 0,
+                health: 30,
+                consumable: true,
+                weight: 1,
+                vision_bonus: 0,
+                cures_status_effects: vec!["shocked".into(), "burning".into(), "poisoned".into()],
+            });
+            vec!["medkit".into()]
+        } else {
+            vec![]
+        };
+        let goal = if use_three_stage {
+            "Find the service key, unlock the service door, collect the vault key to unlock the vault door, retrieve the exit key, and leave through the marked exit."
+                .into()
+        } else if use_multi_key {
             "Find the service key, unlock the service door, retrieve the exit key, and leave through the marked exit."
                 .into()
         } else {
@@ -487,7 +555,7 @@ impl WorldGenerator {
                 trust: 0,
                 dialogue: vec!["Find the key, then open the exit.".into()],
                 patrol: vec![],
-                inventory: vec![],
+                inventory: npc_inventory,
             }),
             containers: vec![Container {
                 id: "supply_case".into(),
@@ -583,43 +651,67 @@ pub fn validate_generated_world(scenario: &Scenario) -> WorldValidation {
             optimal_steps,
         }
     } else {
-        let first_door = interior_locked[0];
-        let first_key_pos = first_door
-            .key_id
-            .as_deref()
-            .and_then(|key_id| scenario.items.iter().find(|item| item.id == key_id))
-            .map(|item| item.position);
-        let dist_spawn_to_first_key =
-            first_key_pos.and_then(|pos| shortest_distance(scenario, scenario.spawn, pos, false));
-        let dist_first_key_to_first_door = first_key_pos.and_then(|pos| {
-            adjacent_positions(first_door.position)
-                .into_iter()
-                .filter_map(|adj| shortest_distance(scenario, pos, adj, false))
-                .min()
-        });
-        let dist_first_door_to_exit_key = key_pos.and_then(|pos| {
-            shortest_distance_with_interior_doors(scenario, first_door.position, pos)
-        });
-        let dist_exit_key_to_exit = match (key_pos, exit) {
-            (Some(k_pos), Some(door)) => adjacent_positions(door.position)
-                .into_iter()
-                .filter_map(|adj| shortest_distance_with_interior_doors(scenario, k_pos, adj))
-                .min(),
-            _ => None,
+        let mut sorted_doors = interior_locked;
+        sorted_doors.sort_by_key(|door| door.position.x);
+        let mut unlocked_doors: BTreeSet<&str> = BTreeSet::new();
+        let mut cursor = scenario.spawn;
+        let mut chain_steps: u32 = 0;
+        let mut chain_ok = true;
+
+        for door in &sorted_doors {
+            let stage_key_pos = door
+                .key_id
+                .as_deref()
+                .and_then(|key_id| scenario.items.iter().find(|item| item.id == key_id))
+                .map(|item| item.position);
+            let d_to_key = stage_key_pos
+                .and_then(|pos| shortest_distance_unlocked(scenario, cursor, pos, &unlocked_doors));
+            let d_to_door = stage_key_pos.and_then(|pos| {
+                adjacent_positions(door.position)
+                    .into_iter()
+                    .filter_map(|adj| {
+                        shortest_distance_unlocked(scenario, pos, adj, &unlocked_doors)
+                    })
+                    .min()
+            });
+            match (d_to_key, d_to_door) {
+                (Some(dk), Some(dd)) => {
+                    // walk to key + pickup(1) + walk to door adj + open(1) + step onto door(1)
+                    chain_steps += dk + dd + 3;
+                    unlocked_doors.insert(door.id.as_str());
+                    cursor = door.position;
+                }
+                _ => {
+                    chain_ok = false;
+                    break;
+                }
+            }
+        }
+        let dist_to_exit_key = if chain_ok {
+            key_pos
+                .and_then(|pos| shortest_distance_unlocked(scenario, cursor, pos, &unlocked_doors))
+        } else {
+            None
         };
-        let required_key_reachable = dist_spawn_to_first_key.is_some()
-            && dist_first_key_to_first_door.is_some()
-            && dist_first_door_to_exit_key.is_some();
+        let dist_exit_key_to_exit = if chain_ok {
+            match (key_pos, exit) {
+                (Some(k_pos), Some(door)) => adjacent_positions(door.position)
+                    .into_iter()
+                    .filter_map(|adj| {
+                        shortest_distance_unlocked(scenario, k_pos, adj, &unlocked_doors)
+                    })
+                    .min(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let required_key_reachable = chain_ok && dist_to_exit_key.is_some();
         let exit_reachable = dist_exit_key_to_exit.is_some();
         let solvable = geometry_valid && spawn_valid && required_key_reachable && exit_reachable;
         let optimal_steps = if solvable {
-            match (
-                dist_spawn_to_first_key,
-                dist_first_key_to_first_door,
-                dist_first_door_to_exit_key,
-                dist_exit_key_to_exit,
-            ) {
-                (Some(d1), Some(d2), Some(d3), Some(d4)) => Some(d1 + d2 + d3 + d4 + 6),
+            match (dist_to_exit_key, dist_exit_key_to_exit) {
+                (Some(d_ek), Some(d_ex)) => Some(chain_steps + d_ek + d_ex + 3),
                 _ => None,
             }
         } else {
@@ -634,6 +726,21 @@ pub fn validate_generated_world(scenario: &Scenario) -> WorldValidation {
             optimal_steps,
         }
     }
+}
+
+fn shortest_distance_unlocked(
+    scenario: &Scenario,
+    start: Pos,
+    target: Pos,
+    unlocked_ids: &BTreeSet<&str>,
+) -> Option<u32> {
+    shortest_distance_with_filter(scenario, start, target, |next| {
+        if let Some(door) = scenario.doors.iter().find(|door| door.position == next) {
+            door.open || !door.locked || unlocked_ids.contains(door.id.as_str())
+        } else {
+            !scenario.walls.contains(&next)
+        }
+    })
 }
 
 fn shortest_distance_with_filter<F>(
@@ -671,20 +778,6 @@ pub(crate) fn shortest_distance(
     shortest_distance_with_filter(scenario, start, target, |next| {
         if let Some(door) = scenario.doors.iter().find(|door| door.position == next) {
             allow_doors || !door.locked || door.open
-        } else {
-            !scenario.walls.contains(&next)
-        }
-    })
-}
-
-fn shortest_distance_with_interior_doors(
-    scenario: &Scenario,
-    start: Pos,
-    target: Pos,
-) -> Option<u32> {
-    shortest_distance_with_filter(scenario, start, target, |next| {
-        if let Some(door) = scenario.doors.iter().find(|door| door.position == next) {
-            !door.is_exit || door.open
         } else {
             !scenario.walls.contains(&next)
         }
@@ -1029,5 +1122,45 @@ mod tests {
                 true
             ));
         }
+    }
+
+    #[test]
+    fn multi_key_chain_four_rooms_generates_three_stage_lock_chain_and_trade_npc() {
+        let config = WorldGeneratorConfig {
+            min_width: 13,
+            max_width: 15,
+            min_height: 7,
+            max_height: 9,
+            min_rooms: 4,
+            max_rooms: 4,
+            hazard_kinds: vec!["electrical".into()],
+            multi_key_chain: true,
+            ..WorldGeneratorConfig::default()
+        };
+        let generator = WorldGenerator::new(config).expect("valid 4-room 3-stage config");
+        let manifest = generator.generate(17).expect("solvable 3-stage world");
+        assert!(manifest.validation.solvable);
+        assert!(manifest.validation.optimal_steps.is_some_and(|s| s >= 9));
+        let door_ids: Vec<&str> = manifest
+            .scenario
+            .doors
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert!(door_ids.contains(&"service_door"));
+        assert!(door_ids.contains(&"vault_door"));
+        assert!(door_ids.contains(&"exit"));
+        let item_ids: Vec<&str> = manifest
+            .scenario
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert!(item_ids.contains(&"service_key"));
+        assert!(item_ids.contains(&"vault_key"));
+        assert!(item_ids.contains(&"exit_key"));
+        assert!(item_ids.contains(&"medkit"));
+        let npc = manifest.scenario.npc.as_ref().expect("guide npc");
+        assert!(npc.inventory.contains(&"medkit".into()));
     }
 }

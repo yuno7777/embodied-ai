@@ -13,7 +13,7 @@ from .observation_encoder import (
     discrete_action_mask,
     resolve_discrete_action,
 )
-from .schemas import AgentDecision, AgentMetadata, PlannerMetadata
+from .schemas import ActionRequest, AgentDecision, AgentMetadata, PlannerMetadata
 
 
 class LinearWorldModel:
@@ -229,3 +229,9 @@ class MPCWorldModelPlanner:
                 ),
             ),
         )
+
+    def act(self, observation: dict[str, Any]) -> ActionRequest:
+        return self.decide(observation).action
+
+    def choose_action(self, observation: dict[str, Any]) -> ActionRequest:
+        return self.act(observation)

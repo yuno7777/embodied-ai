@@ -37,3 +37,21 @@ python scripts/bench_throughput.py --server-url http://127.0.0.1:8098 --steps 25
 ### Takeaway
 With the unoptimized `debug` `sim-server` binary persisting synchronous JSON replay files on every step (and holding store write locks across concurrent HTTP workers on Windows), multi-env HTTP throughput (`4.47 steps/sec` across 4 workers) is slightly slower than single-env HTTP (`5.59 steps/sec`). For high-throughput RL training, either (1) build the in-process PyO3 crate (`rust/crates/sim-py`) for zero-HTTP stepping via `FastEmbodiedEnv` / `FastVecEnv`, or (2) add a `release` build + opt-in headless/in-memory replay mode to `sim-server`.
 
+## 2026-12-05 (V2.3): `--release` `sim-server` + per-run locking + `SIM_PERSIST_MODE` comparison
+
+Command (compiled with `cargo build --release -p sim-server`, per-run `Arc<Mutex<RunRecord>>` locking, and zero-alloc WS broadcast skip, `256` steps / `num_envs=4`):
+
+```powershell
+python scripts/bench_throughput.py --server-url http://127.0.0.1:8097 --steps 256 --num-envs 4
+```
+
+| Binary & `SIM_PERSIST_MODE` | `EmbodiedEnv` single (steps/sec) | `VecEmbodiedEnv` 4-env (steps/sec) | Speedup vs V2.2 debug (4-env) |
+| --- | ---: | ---: | ---: |
+| V2.2 `debug` + `step` (baseline) | 5.59 | 4.47 | 1.0× |
+| V2.3 `release` + `step` | 70.58 | 69.00 | 15.4× |
+| V2.3 `release` + `terminal` | **916.54** | **821.61** | **183.8×** |
+| V2.3 `release` + `none` (headless) | 128.42\* | 551.25 | 123.3× |
+
+\*Single-env `none` included a transient loopback connection warm-up stall (`1.99s` over 256 steps); multi-env `none` completed in `0.4644s`. `SIM_PERSIST_MODE=terminal` delivers the best combination of **>800–900 steps/sec** HTTP throughput while still archiving completed episode replays to disk.
+
+

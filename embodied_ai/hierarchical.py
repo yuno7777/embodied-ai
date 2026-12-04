@@ -113,6 +113,9 @@ class HierarchicalController:
     def act(self, observation: dict[str, Any]) -> ActionRequest:
         return self.decide(observation).action
 
+    def choose_action(self, observation: dict[str, Any]) -> ActionRequest:
+        return self.act(observation)
+
 
 class LLMSubgoalManager:
     """Budgeted high-level LLM subgoal planner with deterministic heuristic fallback.

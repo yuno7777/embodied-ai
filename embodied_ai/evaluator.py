@@ -19,7 +19,7 @@ from .observation_encoder import (
     ObservationEncoder,
     ObservationEncoderConfig,
 )
-from .offline_rl import BehaviorCloningPolicy, IQLPolicy
+from .offline_rl import BehaviorCloningPolicy, DecisionTransformerPolicy, IQLPolicy
 from .ppo import MaskedPPOPolicy
 from .schemas import ActionRequest
 
@@ -29,27 +29,42 @@ def _select_eval_action(
     observation: dict[str, Any],
     encoded_obs: np.ndarray | None,
     action_mask: np.ndarray | None,
-) -> ActionRequest:
+    *,
+    target_return: float = 50.0,
+    prev_action: int | None = None,
+) -> tuple[ActionRequest, int | None]:
     """Invoke a policy strictly in deterministic/greedy evaluation mode."""
+    if isinstance(policy, DecisionTransformerPolicy):
+        if encoded_obs is None or action_mask is None:
+            raise RuntimeError("DecisionTransformerPolicy evaluation requires encoded_obs and action_mask")
+        idx, action = policy.act_with_rtg(
+            observation,
+            encoded_obs,
+            action_mask,
+            target_return=target_return,
+            prev_action=prev_action,
+        )
+        return action, idx
     if isinstance(policy, MaskedPPOPolicy):
         if encoded_obs is None or action_mask is None:
             raise RuntimeError("MaskedPPOPolicy evaluation requires encoded_obs and action_mask")
-        _, action, _, _ = policy.act_encoded(observation, encoded_obs, action_mask, greedy=True)
-        return action
+        idx, action, _, _ = policy.act_encoded(observation, encoded_obs, action_mask, greedy=True)
+        return action, idx
     if isinstance(policy, (MLPQPolicy, DuelingDQNPolicy, BehaviorCloningPolicy, IQLPolicy)):
         if encoded_obs is None or action_mask is None:
             raise RuntimeError(f"{policy.__class__.__name__} evaluation requires encoded_obs and action_mask")
-        _, action = policy.act_encoded(observation, encoded_obs, action_mask, greedy=True)
-        return action
+        idx, action = policy.act_encoded(observation, encoded_obs, action_mask, greedy=True)
+        return action, idx
     if isinstance(policy, TabularQPolicy):
-        return policy.act_greedy(observation)
+        return policy.act_greedy(observation), None
     if hasattr(policy, "act_greedy"):
         action = policy.act_greedy(observation)
     elif hasattr(policy, "act"):
         action = policy.act(observation)
     else:
         action = policy.choose_action(observation)
-    return action if isinstance(action, ActionRequest) else ActionRequest.model_validate(action)
+    validated = action if isinstance(action, ActionRequest) else ActionRequest.model_validate(action)
+    return validated, None
 
 
 def evaluate_policy(
@@ -62,6 +77,7 @@ def evaluate_policy(
     num_frames: int = 1,
     use_slam_memory: bool = False,
     slam_radius: int = 5,
+    target_return: float = 50.0,
     reset_options_for_seed: Callable[[int], dict[str, Any]] | None = None,
     export_trajectories_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -79,7 +95,13 @@ def evaluate_policy(
     if not seeds or max_steps < 1:
         raise ValueError("evaluation requires non-empty seeds and positive max_steps")
 
-    use_encoder = isinstance(policy, (MLPQPolicy, DuelingDQNPolicy, MaskedPPOPolicy, BehaviorCloningPolicy, IQLPolicy)) or encoder is not None
+    use_encoder = (
+        isinstance(
+            policy,
+            (MLPQPolicy, DuelingDQNPolicy, MaskedPPOPolicy, BehaviorCloningPolicy, IQLPolicy, DecisionTransformerPolicy),
+        )
+        or encoder is not None
+    )
     obs_encoder = encoder or (ObservationEncoder(ObservationEncoderConfig()) if use_encoder else None)
 
     episodes: list[dict[str, Any]] = []
@@ -103,7 +125,12 @@ def evaluate_policy(
 
     with env:
         for seed in seeds:
-            if not isinstance(policy, (TabularQPolicy, MLPQPolicy, DuelingDQNPolicy, MaskedPPOPolicy, BehaviorCloningPolicy, IQLPolicy)) and hasattr(policy, "reset"):
+            if isinstance(policy, DecisionTransformerPolicy):
+                policy.reset_context()
+            elif not isinstance(
+                policy,
+                (TabularQPolicy, MLPQPolicy, DuelingDQNPolicy, MaskedPPOPolicy, BehaviorCloningPolicy, IQLPolicy),
+            ) and hasattr(policy, "reset"):
                 policy.reset(seed)
             options = reset_options_for_seed(seed) if reset_options_for_seed else None
             if options is not None:
@@ -114,6 +141,8 @@ def evaluate_policy(
             encoded = reset_info.get("encoded_observation")
             action_mask = reset_info.get("action_mask")
             episode_return = 0.0
+            remaining_rtg = float(target_return)
+            prev_act_idx: int | None = None
             episode_invalid = 0
             last_info: dict[str, Any] = {}
             ep_started = time.perf_counter()
@@ -122,13 +151,21 @@ def evaluate_policy(
 
             for step in range(1, max_steps + 1):
                 infer_started = time.perf_counter()
-                action = _select_eval_action(policy, observation, encoded, action_mask)
+                action, prev_act_idx = _select_eval_action(
+                    policy,
+                    observation,
+                    encoded,
+                    action_mask,
+                    target_return=remaining_rtg,
+                    prev_action=prev_act_idx,
+                )
                 infer_ms = (time.perf_counter() - infer_started) * 1000.0
                 step_latencies_ms.append(infer_ms)
 
                 next_obs, reward, terminated, truncated, info = env.step(action)
                 raw_reward = float(info.get("raw_reward", reward))
                 episode_return += raw_reward
+                remaining_rtg -= raw_reward
                 total_steps += 1
                 if info.get("action_valid") is False:
                     episode_invalid += 1

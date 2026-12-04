@@ -3119,6 +3119,71 @@ mod tests {
             .unwrap();
         assert_eq!(dropped_medkit.position, heavy_env.agent.position);
     }
+
+    #[test]
+    fn serialized_rust_contracts_match_committed_v1_json_schemas() {
+        let schemas_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../schemas");
+        let load_schema = |name: &str| -> serde_json::Value {
+            let raw = std::fs::read_to_string(schemas_dir.join(name))
+                .expect("committed v1 JSON schema should exist");
+            serde_json::from_str(&raw).expect("valid JSON schema")
+        };
+        let assert_keys_match_schema = |value: &serde_json::Value, schema: &serde_json::Value| {
+            let obj = value.as_object().expect("serialized value must be object");
+            let props = schema["properties"]
+                .as_object()
+                .expect("schema must have properties");
+            let req = schema["required"]
+                .as_array()
+                .expect("schema must have required");
+            for key in obj.keys() {
+                assert!(
+                    props.contains_key(key),
+                    "Rust emitted unexpected key {key:?} not in schema properties"
+                );
+            }
+            for key_val in req {
+                let key = key_val.as_str().unwrap();
+                assert!(
+                    obj.contains_key(key),
+                    "Rust payload missing required schema key {key:?}"
+                );
+            }
+        };
+
+        let mut env = Environment::new(s(), 42).unwrap();
+        let obs_val = serde_json::to_value(env.observe()).unwrap();
+        assert_keys_match_schema(&obs_val, &load_schema("observation.v1.json"));
+
+        let step_val = serde_json::to_value(env.step(Action::Wait)).unwrap();
+        assert_keys_match_schema(&step_val, &load_schema("action-result.v1.json"));
+
+        let reward_val = serde_json::to_value(RewardConfig::default()).unwrap();
+        assert_keys_match_schema(&reward_val, &load_schema("reward-config.v1.json"));
+
+        let manifest_schema = load_schema("world-manifest.v1.json");
+        let manifest = generator::WorldGenerator::new(generator::WorldGeneratorConfig {
+            multi_key_chain: true,
+            min_rooms: 3,
+            max_rooms: 4,
+            min_width: 11,
+            max_width: 15,
+            ..generator::WorldGeneratorConfig::default()
+        })
+        .unwrap()
+        .generate(42)
+        .unwrap();
+        let manifest_val = serde_json::to_value(&manifest).unwrap();
+        assert_keys_match_schema(&manifest_val, &manifest_schema);
+        assert_keys_match_schema(
+            &manifest_val["generator_config"],
+            &manifest_schema["$defs"]["WorldGeneratorConfig"],
+        );
+        assert_keys_match_schema(
+            &manifest_val["validation"],
+            &manifest_schema["$defs"]["WorldValidation"],
+        );
+    }
     proptest! {
         #[test]
         fn arbitrary_movement_keeps_resources_and_position_valid(directions in prop::collection::vec(0u8..4, 0..128)) {

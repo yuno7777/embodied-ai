@@ -179,8 +179,12 @@ python -m embodied_ai.cli eval-policy --checkpoint data/checkpoints/masked_ppo.j
 python -m embodied_ai.cli study --config configs/experiments/dueling-dqn-v1.json --policy-seeds 0,1,2 --eval-seed-start 9000 --eval-episodes 10 --eval-checkpoints 4 --reward-config configs/rewards/dense-shaping-v1.json --output data/exports/dqn-study --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli ood-matrix --checkpoint data/checkpoints/dueling_dqn.json --use-slam-memory --seed-start 9000 --episodes 5 --output data/exports/ood-matrix --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli train-iql --trajectory data/runs/YOUR_RUN.trajectory.jsonl --checkpoint data/checkpoints/iql.json
+python -m embodied_ai.cli train-dt --trajectory data/runs/YOUR_RUN.trajectory.jsonl --checkpoint data/checkpoints/decision_transformer.json
+python -m embodied_ai.cli eval-policy --checkpoint data/checkpoints/decision_transformer.json --target-return 50 --server-url http://127.0.0.1:8080
+python -m embodied_ai.cli eval-policy --provider hierarchical --server-url http://127.0.0.1:8080
 python -m embodied_ai.cli render-replay --replay data/runs/YOUR_RUN.replay.json --output data/exports/rollout.svg --animated --fps 4
 python -m embodied_ai.cli list-experiments --root data
+python -m embodied_ai.cli index-experiments --root data --db data/experiment_index.sqlite
 python -m embodied_ai.cli prune-runs --runs-dir data/runs --keep-latest 20
 python scripts/bench_throughput.py --server-url http://127.0.0.1:8080 --steps 256 --num-envs 4
 python -m embodied_ai.cli eval-policy --provider cautious --seed-start 9000 --episodes 20 --output data/exports/cautious_eval.json --server-url http://127.0.0.1:8080
@@ -253,6 +257,8 @@ All entries clearly distinguish **Verified** local checks from **TBD** full-scal
 | Policy / Suite | Scope | Status | Verified Output / Notes |
 | --- | --- | --- | --- |
 | `scripted` (catalog `survival_room`) | Live Rust server smoke (`scripts/smoke_test.ps1`, seed 42) | **Verified** | Escapes deterministically (`terminal_reason: escaped`), replay & reward-profile provenance validated |
+| `MaskedPPOPolicy` + `intrinsic=0.1` + `EgocentricSLAMMemory` + `dense-shaping-v1.json` | Live Rust `sim-server` (`--release`, `SIM_PERSIST_MODE=none`) 3-seed study (16 eps × 48 steps, eval `9000..9004`) | **Verified** | Return IQM **`-49.47`** (95% CI `[-54.40, -45.20]`), `invalid_action_rate=0.0`, `1,944 Hz` |
+| `DuelingDQNPolicy` (NoisyNet + `n_step=3` + `intrinsic=0.1`) + SLAM + `dense-shaping-v1.json` | Live Rust `sim-server` (`--release`, `SIM_PERSIST_MODE=none`) 3-seed study (16 eps × 48 steps, eval `9000..9004`) | **Verified** | Return IQM **`-51.93`** (95% CI `[-59.40, -48.00]`), `invalid_action_rate=0.0`, `2,479 Hz` |
 | `DuelingDQNPolicy` + PER + `EgocentricSLAMMemory` + `dense-shaping-v1.json` | Live Rust `sim-server` 2-seed study (8 train eps × 64 steps, 2 checkpoints, eval `9000..9003`) | **Verified** | Learning curve `-62.75` (ep 4) → `-61.0` (ep 8, 95% CI `[-62.0, -60.0]`), `invalid_action_rate=0.0`, `5,588 Hz`, `learning_curve.svg` generated |
 | `DuelingDQNPolicy` + PER + `EgocentricSLAMMemory` | Live Rust `sim-server` smoke (10 train eps × 64 steps, eval seeds `9000..9004`) | **Verified** | 640 env steps / 609 optim steps (`mean_loss=0.00083`, `mean_td_error=0.0425`); eval return `-83.6 ± 39.2`, invalid-action rate `0.153`, inference `0.2085 ms` (`4,796 Hz`) |
 | `MaskedPPOPolicy` + GAE + `EgocentricSLAMMemory` | Live Rust `sim-server` smoke (10 train eps × 64 steps, eval seeds `9000..9004`) | **Verified** | 640 env steps / 5 updates (`mean_policy_loss=-0.00386`, `mean_value_loss=0.00240`, `approx_kl=0.00019`); eval return `-186.0 ± 5.06`, inference `0.5347 ms` (`1,870 Hz`) |

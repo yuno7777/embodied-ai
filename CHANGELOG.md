@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.3.0
+
+### Performance & Throughput Scaling
+- Refactored `sim-server` to per-run concurrency (`RwLock<HashMap<Uuid, Arc<Mutex<RunRecord>>>>`), added `SIM_PERSIST_MODE` (`step` | `terminal` | `none`) / `SIM_PERSIST_REPLAYS` + `SIM_RUN_DIR`, and skipped WebSocket payload allocation when no subscribers are connected.
+- Wired `n_step`, Factorized NoisyNet exploration, and SLAM count-based `intrinsic_reward_coef` into vectorized `train_dueling_dqn_vec` and `train_masked_ppo_vec`.
+- Fixed standalone path resolution in `scripts/bench_throughput.py`.
+
+### Core RL, World Mechanics & Rust Schema Parity
+- Added `train-dt` CLI subcommand, RTG-conditioned Decision Transformer evaluation (`--target-return`), and `hierarchical` / `mpc` provider selection across `cli.py` and `evaluator.py`.
+- Added `load_cnn_gru_ppo` checkpoint restoration in `embodied_ai/torch_policies.py`.
+- Upgraded Rust `multi_key_chain` procedural worlds to generate **3-stage lock chains** (`service_key` → `service_door` → `vault_key` → `vault_door` → `exit_key` → `exit`) for 4–5 room topologies, equipped procedural NPCs with tradeable `"medkit"` inventories, and generalized BFS $L^*$ solvability validation to arbitrary $K$-stage lock chains.
+- Added automated Rust ↔ `schemas/*.v1.json` golden key-parity test in `sim-core` closing the Rust ↔ JSON Schema ↔ Python verification triangle.
+
+### Observer UI & Experiment Indexing
+- Added interactive **World Generator Studio** (`/worlds`) with live SVG map preview, $L^*$ validation metrics, and JSON config inspection.
+- Added curve metric switcher (`Mean return` / `Success rate`), multi-study SVG overlay, and CSV export to `/benchmarks`, plus unified top-level navigation across `/`, `/benchmarks`, `/compare`, and `/worlds`.
+- Added zero-dependency SQLite `ExperimentIndexDB` in `embodied_ai/registry.py` and `index-experiments` CLI command.
+
 ## v2.2.0
 
 ### Core RL, Offline RL & Planning

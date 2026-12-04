@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use tower_http::{cors::CorsLayer, services::ServeDir};
 use uuid::Uuid;
 
@@ -155,18 +155,90 @@ struct RunStatus {
     terminal_reason: Option<String>,
     step: u32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistMode {
+    Step,
+    Terminal,
+    None,
+}
+impl PersistMode {
+    fn from_env() -> Self {
+        if let Ok(raw) = std::env::var("SIM_PERSIST_REPLAYS") {
+            let lower = raw.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "0" | "false" | "no" | "off" | "none") {
+                return Self::None;
+            }
+        }
+        if let Ok(raw) = std::env::var("SIM_PERSIST_MODE") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "false" | "0" => return Self::None,
+                "terminal" | "end" => return Self::Terminal,
+                _ => return Self::Step,
+            }
+        }
+        Self::Step
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Terminal => "terminal",
+            Self::None => "none",
+        }
+    }
+}
+fn default_run_dir() -> PathBuf {
+    std::env::var_os("SIM_RUN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../data/runs"))
+}
 #[derive(Clone)]
 struct AppState {
-    runs: Arc<Mutex<HashMap<Uuid, RunRecord>>>,
+    runs: Arc<RwLock<HashMap<Uuid, Arc<Mutex<RunRecord>>>>>,
     updates: broadcast::Sender<(Uuid, String)>,
+    persist_mode: PersistMode,
+    run_dir: PathBuf,
 }
 impl Default for AppState {
     fn default() -> Self {
+        Self::with_config(PersistMode::from_env(), default_run_dir())
+    }
+}
+impl AppState {
+    fn with_config(persist_mode: PersistMode, run_dir: PathBuf) -> Self {
         let (updates, _) = broadcast::channel(128);
         Self {
             runs: Arc::default(),
             updates,
+            persist_mode,
+            run_dir,
         }
+    }
+    async fn get_run(&self, id: Uuid) -> Option<Arc<Mutex<RunRecord>>> {
+        self.runs.read().await.get(&id).cloned()
+    }
+    fn should_persist(&self, is_terminal: bool) -> bool {
+        match self.persist_mode {
+            PersistMode::Step => true,
+            PersistMode::Terminal => is_terminal,
+            PersistMode::None => false,
+        }
+    }
+    fn persist_record(&self, run: &RunRecord, is_terminal: bool) -> Result<(), String> {
+        if !self.should_persist(is_terminal) {
+            return Ok(());
+        }
+        persist_to(
+            &self.run_dir,
+            PersistenceInput {
+                env: &run.env,
+                world_manifest: run.world_manifest.as_ref(),
+                timeline: &run.history,
+                observations: &run.observations,
+                decisions: &run.decisions,
+                actions: &run.actions,
+                control: run.control_snapshot(),
+            },
+        )
     }
 }
 #[derive(Deserialize)]
@@ -401,29 +473,6 @@ fn scenario() -> Scenario {
         .find(|configured| configured.id == "survival_room")
         .unwrap_or_else(bundled_scenario)
 }
-fn persist(
-    env: &Environment,
-    world_manifest: Option<&WorldManifest>,
-    timeline: &[WorldSnapshot],
-    observations: &[Observation],
-    decisions: &[DecisionRecord],
-    actions: &[Action],
-    control: ControlStats,
-) -> Result<(), String> {
-    let directory = std::path::Path::new("../data/runs");
-    persist_to(
-        directory,
-        PersistenceInput {
-            env,
-            world_manifest,
-            timeline,
-            observations,
-            decisions,
-            actions,
-            control,
-        },
-    )
-}
 fn persist_to(directory: &FsPath, input: PersistenceInput<'_>) -> Result<(), String> {
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("cannot create replay directory: {error}"))?;
@@ -465,14 +514,14 @@ fn persistence_error(error: String) -> (StatusCode, String) {
         "replay persistence failed".into(),
     )
 }
-fn saved_replay(id: Uuid) -> Option<Replay> {
-    let path = std::path::Path::new("../data/runs").join(format!("{id}.replay.json"));
+fn saved_replay_in(directory: &FsPath, id: Uuid) -> Option<Replay> {
+    let path = directory.join(format!("{id}.replay.json"));
     std::fs::read(path)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
 }
-fn saved_replays() -> Vec<Replay> {
-    let Ok(entries) = std::fs::read_dir("../data/runs") else {
+fn saved_replays_in(directory: &FsPath) -> Vec<Replay> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return vec![];
     };
     entries
@@ -487,8 +536,13 @@ fn saved_replays() -> Vec<Replay> {
         .filter_map(|raw| serde_json::from_slice(&raw).ok())
         .collect()
 }
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status":"ok","protocol_version":1,"engine":"rust"}))
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "protocol_version": 1,
+        "engine": "rust",
+        "persist_mode": state.persist_mode.as_str(),
+    }))
 }
 async fn scenarios() -> Json<Vec<Scenario>> {
     Json(scenario_catalog())
@@ -590,9 +644,9 @@ async fn create(
     let id = env.run_id;
     let observation = env.observe();
     let snapshot = env.snapshot();
-    state.runs.lock().await.insert(
+    state.runs.write().await.insert(
         id,
-        RunRecord {
+        Arc::new(Mutex::new(RunRecord {
             env,
             world_manifest: generated_manifest.clone(),
             paused: false,
@@ -604,12 +658,14 @@ async fn create(
             controller: request.controller,
             control_phase: request.controller.into(),
             control_since: Instant::now(),
-        },
+        })),
     );
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"run_created","snapshot":snapshot.clone()}).to_string(),
-    ));
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"run_created","snapshot":snapshot.clone()}).to_string(),
+        ));
+    }
     Ok((
         StatusCode::CREATED,
         Json(
@@ -618,95 +674,79 @@ async fn create(
     ))
 }
 async fn runs(State(state): State<AppState>) -> Json<Vec<WorldSnapshot>> {
-    Json(
-        state
-            .runs
-            .lock()
-            .await
-            .values()
-            .map(|r| r.env.snapshot())
-            .collect(),
-    )
+    let handles: Vec<Arc<Mutex<RunRecord>>> = state.runs.read().await.values().cloned().collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        out.push(handle.lock().await.env.snapshot());
+    }
+    Json(out)
 }
 async fn snapshot(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<WorldSnapshot>, StatusCode> {
-    state
-        .runs
-        .lock()
-        .await
-        .get(&id)
-        .map(|r| Json(r.env.snapshot()))
-        .ok_or(StatusCode::NOT_FOUND)
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let run = handle.lock().await;
+    Ok(Json(run.env.snapshot()))
 }
 async fn run_status(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<RunStatus>, StatusCode> {
-    state
-        .runs
-        .lock()
-        .await
-        .get(&id)
-        .map(|run| {
-            Json(RunStatus {
-                paused: run.paused,
-                done: run.env.done,
-                terminal_reason: run.env.terminal_reason.clone(),
-                step: run.env.step,
-            })
-        })
-        .ok_or(StatusCode::NOT_FOUND)
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let run = handle.lock().await;
+    Ok(Json(RunStatus {
+        paused: run.paused,
+        done: run.env.done,
+        terminal_reason: run.env.terminal_reason.clone(),
+        step: run.env.step,
+    }))
 }
 async fn observation(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Observation>, StatusCode> {
-    state
-        .runs
-        .lock()
-        .await
-        .get(&id)
-        .map(|run| Json(run.env.observe()))
-        .ok_or(StatusCode::NOT_FOUND)
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let run = handle.lock().await;
+    Ok(Json(run.env.observe()))
 }
 async fn events(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Event>>, StatusCode> {
-    state
-        .runs
-        .lock()
-        .await
-        .get(&id)
-        .map(|r| Json(r.env.events.clone()))
-        .ok_or(StatusCode::NOT_FOUND)
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let run = handle.lock().await;
+    Ok(Json(run.env.events.clone()))
 }
 async fn replay(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<Replay>, StatusCode> {
-    let current = state.runs.lock().await.get(&id).map(|r| Replay {
-        replay_version: REPLAY_VERSION,
-        seed: r.env.seed,
-        scenario_id: r.env.scenario.id.clone(),
-        scenario_version: r.env.scenario.version,
-        max_steps: r.env.scenario.max_steps,
-        observation_mode: r.env.observation_mode,
-        engine_version: "rust-v1".into(),
-        world_manifest: r.world_manifest.clone(),
-        reward_config: r.env.reward_config.clone(),
-        snapshot: r.env.snapshot(),
-        events: r.env.events.clone(),
-        timeline: r.history.clone(),
-        observations: r.observations.clone(),
-        decisions: r.decisions.clone(),
-        actions: r.actions.clone(),
-        control: r.control_snapshot(),
-    });
+    let current = if let Some(handle) = state.get_run(id).await {
+        let r = handle.lock().await;
+        Some(Replay {
+            replay_version: REPLAY_VERSION,
+            seed: r.env.seed,
+            scenario_id: r.env.scenario.id.clone(),
+            scenario_version: r.env.scenario.version,
+            max_steps: r.env.scenario.max_steps,
+            observation_mode: r.env.observation_mode,
+            engine_version: "rust-v1".into(),
+            world_manifest: r.world_manifest.clone(),
+            reward_config: r.env.reward_config.clone(),
+            snapshot: r.env.snapshot(),
+            events: r.env.events.clone(),
+            timeline: r.history.clone(),
+            observations: r.observations.clone(),
+            decisions: r.decisions.clone(),
+            actions: r.actions.clone(),
+            control: r.control_snapshot(),
+        })
+    } else {
+        None
+    };
     current
-        .or_else(|| saved_replay(id))
+        .or_else(|| saved_replay_in(&state.run_dir, id))
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }
@@ -714,7 +754,8 @@ async fn restore_replay(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    let saved = saved_replay(id).ok_or((StatusCode::NOT_FOUND, "replay not found".into()))?;
+    let saved = saved_replay_in(&state.run_dir, id)
+        .ok_or((StatusCode::NOT_FOUND, "replay not found".into()))?;
     let generated_manifest = saved.world_manifest.clone();
     let mut configured = match generated_manifest.as_ref() {
         Some(manifest) => {
@@ -812,7 +853,11 @@ async fn restore_replay(
         control_phase: ControlPhase::Provider,
         control_since: Instant::now(),
     };
-    state.runs.lock().await.insert(new_id, record);
+    state
+        .runs
+        .write()
+        .await
+        .insert(new_id, Arc::new(Mutex::new(record)));
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -831,21 +876,18 @@ async fn restore_replay(
         })),
     ))
 }
-async fn archived_replays() -> Json<Vec<Replay>> {
-    Json(saved_replays())
+async fn archived_replays(State(state): State<AppState>) -> Json<Vec<Replay>> {
+    Json(saved_replays_in(&state.run_dir))
 }
 async fn benchmarks(State(state): State<AppState>) -> Json<BenchmarkSummary> {
-    let mut records = state
-        .runs
-        .lock()
-        .await
-        .values()
-        .map(|run| {
-            let snapshot = run.env.snapshot();
-            (snapshot.run_id, (snapshot, run.decisions.clone()))
-        })
-        .collect::<HashMap<Uuid, (WorldSnapshot, Vec<DecisionRecord>)>>();
-    for replay in saved_replays() {
+    let handles: Vec<Arc<Mutex<RunRecord>>> = state.runs.read().await.values().cloned().collect();
+    let mut records = HashMap::with_capacity(handles.len());
+    for handle in handles {
+        let run = handle.lock().await;
+        let snapshot = run.env.snapshot();
+        records.insert(snapshot.run_id, (snapshot, run.decisions.clone()));
+    }
+    for replay in saved_replays_in(&state.run_dir) {
         records
             .entry(replay.snapshot.run_id)
             .or_insert((replay.snapshot, replay.decisions));
@@ -913,8 +955,8 @@ async fn pause(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if run.env.done {
         return Err(StatusCode::CONFLICT);
     }
@@ -922,35 +964,40 @@ async fn pause(
         run.transition_control(ControlPhase::Paused);
     }
     run.paused = true;
-    let _ = state
-        .updates
-        .send((id, serde_json::json!({"type":"run_paused"}).to_string()));
+    if state.updates.receiver_count() > 0 {
+        let _ = state
+            .updates
+            .send((id, serde_json::json!({"type":"run_paused"}).to_string()));
+    }
     Ok(Json(serde_json::json!({"paused":true})))
 }
 async fn resume(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if run.env.done {
         return Err(StatusCode::CONFLICT);
     }
     if run.paused {
-        run.transition_control(run.controller.into());
+        let phase = run.controller.into();
+        run.transition_control(phase);
     }
     run.paused = false;
-    let _ = state
-        .updates
-        .send((id, serde_json::json!({"type":"run_resumed"}).to_string()));
+    if state.updates.receiver_count() > 0 {
+        let _ = state
+            .updates
+            .send((id, serde_json::json!({"type":"run_resumed"}).to_string()));
+    }
     Ok(Json(serde_json::json!({"paused":false})))
 }
 async fn abort(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<WorldSnapshot>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if run.env.done {
         return Ok(Json(run.env.snapshot()));
     }
@@ -958,30 +1005,26 @@ async fn abort(
     run.env
         .interrupt("aborted", "Run was aborted by the researcher.");
     let snapshot = run.env.snapshot();
+    let observation = run.env.observe();
     run.history.push(snapshot.clone());
-    run.observations.push(run.env.observe());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(|error| persistence_error(error).0)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
-    ));
+    run.observations.push(observation);
+    state
+        .persist_record(&run, true)
+        .map_err(|error| persistence_error(error).0)?;
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
+        ));
+    }
     Ok(Json(snapshot))
 }
 async fn provider_error(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
 ) -> Result<Json<WorldSnapshot>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if run.env.done {
         return Ok(Json(run.env.snapshot()));
     }
@@ -991,22 +1034,18 @@ async fn provider_error(
         "The provider became unavailable; partial run state was preserved.",
     );
     let snapshot = run.env.snapshot();
+    let observation = run.env.observe();
     run.history.push(snapshot.clone());
-    run.observations.push(run.env.observe());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(|error| persistence_error(error).0)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
-    ));
+    run.observations.push(observation);
+    state
+        .persist_record(&run, true)
+        .map_err(|error| persistence_error(error).0)?;
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
+        ));
+    }
     Ok(Json(snapshot))
 }
 async fn stop_run(
@@ -1014,8 +1053,8 @@ async fn stop_run(
     State(state): State<AppState>,
     Json(input): Json<StopRun>,
 ) -> Result<Json<WorldSnapshot>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     let (reason, message) = match input.reason {
         StopReason::ClientTimeout => (
             "client_timeout",
@@ -1032,22 +1071,18 @@ async fn stop_run(
     run.transition_control(ControlPhase::Finished);
     run.env.interrupt(reason, message);
     let snapshot = run.env.snapshot();
+    let observation = run.env.observe();
     run.history.push(snapshot.clone());
-    run.observations.push(run.env.observe());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(|error| persistence_error(error).0)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
-    ));
+    run.observations.push(observation);
+    state
+        .persist_record(&run, true)
+        .map_err(|error| persistence_error(error).0)?;
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"run_completed","snapshot":snapshot.clone()}).to_string(),
+        ));
+    }
     Ok(Json(snapshot))
 }
 async fn record_decision(
@@ -1099,10 +1134,11 @@ async fn record_decision(
             ));
         }
     }
-    let mut runs = state.runs.lock().await;
-    let run = runs
-        .get_mut(&id)
+    let handle = state
+        .get_run(id)
+        .await
         .ok_or((StatusCode::NOT_FOUND, "run not found".into()))?;
+    let mut run = handle.lock().await;
     if run.env.done {
         return Err((StatusCode::CONFLICT, "run is terminal".into()));
     }
@@ -1117,20 +1153,15 @@ async fn record_decision(
         agent_metadata: input.agent_metadata,
     };
     run.decisions.push(decision.clone());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(persistence_error)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"agent_decision","decision":decision}).to_string(),
-    ));
+    state
+        .persist_record(&run, false)
+        .map_err(persistence_error)?;
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"agent_decision","decision":decision}).to_string(),
+        ));
+    }
     Ok(Json(decision))
 }
 async fn step(
@@ -1138,8 +1169,8 @@ async fn step(
     State(state): State<AppState>,
     Json(StrictAction(action)): Json<StrictAction>,
 ) -> Result<Json<StepResult>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if run.paused || run.env.done {
         return Err(StatusCode::CONFLICT);
     };
@@ -1156,22 +1187,28 @@ async fn step(
     if run.env.done {
         run.transition_control(ControlPhase::Finished);
     }
-    run.history.push(run.env.snapshot());
-    run.observations.push(result.observation.clone());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(|error| persistence_error(error).0)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"simulation_event","result":result,"snapshot":run.env.snapshot()}).to_string(),
-    ));
+    let snapshot_needed =
+        state.persist_mode != PersistMode::None || state.updates.receiver_count() > 0;
+    let latest_snapshot = if snapshot_needed {
+        let snap = run.env.snapshot();
+        run.history.push(snap.clone());
+        run.observations.push(result.observation.clone());
+        Some(snap)
+    } else {
+        None
+    };
+    let is_terminal = run.env.done;
+    state
+        .persist_record(&run, is_terminal)
+        .map_err(|error| persistence_error(error).0)?;
+    if state.updates.receiver_count() > 0 {
+        let snap = latest_snapshot.unwrap_or_else(|| run.env.snapshot());
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"simulation_event","result":result,"snapshot":snap})
+                .to_string(),
+        ));
+    }
     Ok(Json(result))
 }
 async fn manual_step(
@@ -1179,8 +1216,8 @@ async fn manual_step(
     State(state): State<AppState>,
     Json(StrictAction(action)): Json<StrictAction>,
 ) -> Result<Json<StepResult>, StatusCode> {
-    let mut runs = state.runs.lock().await;
-    let run = runs.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
     if !run.paused || run.env.done {
         return Err(StatusCode::CONFLICT);
     }
@@ -1195,22 +1232,20 @@ async fn manual_step(
         run.transition_control(ControlPhase::Finished);
     }
     run.control.manual_steps += 1;
-    run.history.push(run.env.snapshot());
+    let snap = run.env.snapshot();
+    run.history.push(snap.clone());
     run.observations.push(result.observation.clone());
-    persist(
-        &run.env,
-        run.world_manifest.as_ref(),
-        &run.history,
-        &run.observations,
-        &run.decisions,
-        &run.actions,
-        run.control_snapshot(),
-    )
-    .map_err(|error| persistence_error(error).0)?;
-    let _ = state.updates.send((
-        id,
-        serde_json::json!({"type":"manual_simulation_event","result":result,"snapshot":run.env.snapshot()}).to_string(),
-    ));
+    let is_terminal = run.env.done;
+    state
+        .persist_record(&run, is_terminal)
+        .map_err(|error| persistence_error(error).0)?;
+    if state.updates.receiver_count() > 0 {
+        let _ = state.updates.send((
+            id,
+            serde_json::json!({"type":"manual_simulation_event","result":result,"snapshot":snap})
+                .to_string(),
+        ));
+    }
     Ok(Json(result))
 }
 async fn ws(
@@ -1218,13 +1253,10 @@ async fn ws(
     State(state): State<AppState>,
     socket: WebSocketUpgrade,
 ) -> Result<axum::response::Response, StatusCode> {
-    let initial = state
-        .runs
-        .lock()
-        .await
-        .get(&id)
-        .map(|r| serde_json::json!({"type":"state","snapshot":r.env.snapshot(),"observation":r.env.observe()}).to_string())
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let r = handle.lock().await;
+    let initial = serde_json::json!({"type":"state","snapshot":r.env.snapshot(),"observation":r.env.observe()}).to_string();
+    drop(r);
     Ok(socket.on_upgrade(move |socket| ws_session(socket, id, state.updates.subscribe(), initial)))
 }
 async fn ws_session(
@@ -1500,8 +1532,8 @@ mod tests {
         let state = AppState::default();
         let (_, Json(created)) = create(State(state.clone()), None).await.unwrap();
         let id: Uuid = created["run_id"].as_str().unwrap().parse().unwrap();
-        let mut runs = state.runs.lock().await;
-        let run = runs.get_mut(&id).unwrap();
+        let handle = state.get_run(id).await.unwrap();
+        let mut run = handle.lock().await;
         let start = run.control_since;
         run.transition_control_at(ControlPhase::Paused, start + Duration::from_millis(100));
         run.transition_control_at(ControlPhase::Manual, start + Duration::from_millis(300));
@@ -1531,8 +1563,8 @@ mod tests {
         .await
         .unwrap();
         let before = {
-            let runs = state.runs.lock().await;
-            let run = runs.get(&id).unwrap();
+            let handle = state.get_run(id).await.unwrap();
+            let run = handle.lock().await;
             let totals = run.control_snapshot();
             assert_eq!(totals.manual_steps, 1);
             assert_eq!(totals.provider_steps, 0);
@@ -1552,13 +1584,64 @@ mod tests {
         let _ = provider_error(Path(id), State(state.clone()))
             .await
             .unwrap();
-        let runs = state.runs.lock().await;
-        let run = runs.get(&id).unwrap();
+        let handle = state.get_run(id).await.unwrap();
+        let run = handle.lock().await;
         assert_eq!(run.history.len(), before.0);
         assert_eq!(
             serde_json::to_value(run.control_snapshot()).unwrap(),
             before.1
         );
+    }
+
+    #[tokio::test]
+    async fn headless_and_terminal_persist_modes_skip_per_step_disk_writes() {
+        let headless_dir = std::env::temp_dir().join(format!("sim-headless-{}", Uuid::new_v4()));
+        let headless = AppState::with_config(PersistMode::None, headless_dir.clone());
+        let request = serde_json::from_value(serde_json::json!({"max_steps":2})).unwrap();
+        let (_, Json(created)) = create(State(headless.clone()), Some(Json(request)))
+            .await
+            .unwrap();
+        let id: Uuid = created["run_id"].as_str().unwrap().parse().unwrap();
+        let _ = step(
+            Path(id),
+            State(headless.clone()),
+            Json(StrictAction(Action::Wait)),
+        )
+        .await
+        .unwrap();
+        let _ = step(
+            Path(id),
+            State(headless.clone()),
+            Json(StrictAction(Action::Wait)),
+        )
+        .await
+        .unwrap();
+        assert!(!headless_dir.exists());
+
+        let term_dir = std::env::temp_dir().join(format!("sim-terminal-{}", Uuid::new_v4()));
+        let terminal = AppState::with_config(PersistMode::Terminal, term_dir.clone());
+        let req2 = serde_json::from_value(serde_json::json!({"max_steps":2})).unwrap();
+        let (_, Json(created2)) = create(State(terminal.clone()), Some(Json(req2)))
+            .await
+            .unwrap();
+        let id2: Uuid = created2["run_id"].as_str().unwrap().parse().unwrap();
+        let _ = step(
+            Path(id2),
+            State(terminal.clone()),
+            Json(StrictAction(Action::Wait)),
+        )
+        .await
+        .unwrap();
+        assert!(!term_dir.join(format!("{id2}.replay.json")).exists());
+        let _ = step(
+            Path(id2),
+            State(terminal.clone()),
+            Json(StrictAction(Action::Wait)),
+        )
+        .await
+        .unwrap();
+        assert!(term_dir.join(format!("{id2}.replay.json")).exists());
+        let _ = std::fs::remove_dir_all(&term_dir);
     }
 
     #[tokio::test]

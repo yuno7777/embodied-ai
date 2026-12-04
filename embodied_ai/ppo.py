@@ -559,6 +559,7 @@ def train_masked_ppo_vec(
     slam_radius: int = 5,
     reward_scale: float = 1.0,
     reward_clip: float | None = None,
+    intrinsic_reward_coef: float = 0.0,
     reset_options_for_seed: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, float]:
     """Vectorized Masked-Action PPO trainer collecting parallel rollouts across N envs."""
@@ -575,6 +576,7 @@ def train_masked_ppo_vec(
             reward_clip=reward_clip,
             use_slam_memory=use_slam_memory,
             slam_radius=slam_radius,
+            intrinsic_reward_coef=intrinsic_reward_coef,
         )
 
     probe = _make_wrapped()
