@@ -3,6 +3,7 @@
 Strictly operates on public agent observations emitted by the authoritative Rust
 sensor boundary. Never accesses privileged evaluator metrics or world snapshots.
 """
+
 from __future__ import annotations
 
 from collections import deque
@@ -11,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from .action_candidates import public_action_candidates
+from .action_candidates import BASIC_ACTIONS, public_action_candidates
 from .schemas import ActionRequest
 from .slam_memory import EgocentricSLAMConfig, EgocentricSLAMMemory
 
@@ -22,14 +23,7 @@ _FACING_TO_INDEX: dict[str, int] = {
     "east": 2,
     "west": 3,
 }
-_BASIC_ACTION_SLOTS: tuple[ActionRequest, ...] = (
-    ActionRequest(type="move", direction="north"),
-    ActionRequest(type="move", direction="south"),
-    ActionRequest(type="move", direction="east"),
-    ActionRequest(type="move", direction="west"),
-    ActionRequest(type="inspect"),
-    ActionRequest(type="wait"),
-)
+_BASIC_SLOTS = {(action.type, action.direction): index for index, action in enumerate(BASIC_ACTIONS)}
 OPEN_ACTION_INDEX = 6
 PICKUP_ACTION_INDEX = 7
 USE_ITEM_ACTION_INDEX = 8
@@ -40,16 +34,16 @@ NUM_GRID_CHANNELS = 7
 
 def action_to_discrete_index(action: ActionRequest) -> int:
     """Map a typed public ActionRequest to its canonical discrete slot [0, 8]."""
+    slot = _BASIC_SLOTS.get((action.type, action.direction))
+    if slot is not None and action.target_id is None and action.item_id is None and action.message is None:
+        return slot
     if action.type == "open" and action.target_id:
         return OPEN_ACTION_INDEX
     if action.type == "pickup" and action.item_id:
         return PICKUP_ACTION_INDEX
     if action.type == "use_item" and action.item_id:
         return USE_ITEM_ACTION_INDEX
-    try:
-        return _BASIC_ACTION_SLOTS.index(action)
-    except ValueError as error:
-        raise ValueError("action is outside the canonical discrete action set") from error
+    raise ValueError("action is outside the canonical discrete action set")
 
 
 def discrete_action_candidates(observation: dict[str, Any]) -> list[tuple[int, ActionRequest]]:
@@ -88,8 +82,7 @@ def _blocked_relative_moves(observation: dict[str, Any]) -> set[str]:
             continue
         entities = adj.get("entities", [])
         if isinstance(entities, list) and any(
-            isinstance(e, dict) and e.get("type") == "door" and e.get("state") != "open"
-            for e in entities
+            isinstance(e, dict) and e.get("type") == "door" and e.get("state") != "open" for e in entities
         ):
             blocked.add(direction)
     return blocked
@@ -156,8 +149,6 @@ class ObservationEncoder:
     def __init__(self, config: ObservationEncoderConfig | None = None) -> None:
         self.config = config or ObservationEncoderConfig()
         self.grid_size = 2 * self.config.grid_radius + 1
-        self._scalar_buf = np.zeros(NUM_SCALAR_FEATURES, dtype=np.float32)
-        self._grid_buf = np.zeros(self.grid_shape, dtype=np.float32)
 
     @property
     def grid_shape(self) -> tuple[int, int, int]:
@@ -169,23 +160,26 @@ class ObservationEncoder:
 
     def encode_scalars(self, observation: dict[str, Any]) -> np.ndarray:
         """Encode normalized body vitals, inventory ratio, and facing one-hot."""
+        scalars = np.zeros(NUM_SCALAR_FEATURES, dtype=np.float32)
+        self._write_scalars(observation, scalars)
+        return scalars
+
+    def _write_scalars(self, observation: dict[str, Any], scalars: np.ndarray) -> None:
         agent = observation.get("agent", {}) if isinstance(observation, dict) else {}
         if not isinstance(agent, dict):
             agent = {}
-        health = float(np.clip(float(agent.get("health", 0.0)) / 100.0, 0.0, 1.0))
-        energy = float(np.clip(float(agent.get("energy", 0.0)) / 100.0, 0.0, 1.0))
-        hydration = float(np.clip(float(agent.get("hydration", 0.0)) / 100.0, 0.0, 1.0))
+        health = min(max(float(agent.get("health", 0.0)) / 100.0, 0.0), 1.0)
+        energy = min(max(float(agent.get("energy", 0.0)) / 100.0, 0.0), 1.0)
+        hydration = min(max(float(agent.get("hydration", 0.0)) / 100.0, 0.0), 1.0)
         inventory = agent.get("inventory", [])
         inv_list = inventory if isinstance(inventory, list) else []
         max_inv = max(int(agent.get("max_inventory", 4) or 4), 1)
-        inv_ratio = float(np.clip(len(inv_list) / max_inv, 0.0, 1.0))
+        inv_ratio = min(max(len(inv_list) / max_inv, 0.0), 1.0)
         has_key = 1.0 if any("key" in str(item).lower() for item in inv_list) else 0.0
         effects = agent.get("status_effects", [])
         effect_count = len(effects) if isinstance(effects, list) else 0
-        effect_ratio = float(np.clip(effect_count / self.config.max_status_effects, 0.0, 1.0))
+        effect_ratio = min(max(effect_count / self.config.max_status_effects, 0.0), 1.0)
 
-        scalars = self._scalar_buf
-        scalars.fill(0.0)
         scalars[0] = health
         scalars[1] = energy
         scalars[2] = hydration
@@ -195,16 +189,18 @@ class ObservationEncoder:
         facing_idx = _FACING_TO_INDEX.get(str(agent.get("facing", "")).lower())
         if facing_idx is not None:
             scalars[6 + facing_idx] = 1.0
-        return scalars.copy()
 
     def encode_grid(self, observation: dict[str, Any]) -> np.ndarray:
         """Encode visible_cells into an egocentric (C, H, W) float32 tensor."""
+        grid = np.zeros(self.grid_shape, dtype=np.float32)
+        self._write_grid(observation, grid)
+        return grid
+
+    def _write_grid(self, observation: dict[str, Any], grid: np.ndarray) -> None:
         radius = self.config.grid_radius
-        grid = self._grid_buf
-        grid.fill(0.0)
         visible_cells = observation.get("visible_cells", []) if isinstance(observation, dict) else []
         if not isinstance(visible_cells, list):
-            return grid.copy()
+            return
 
         for cell in visible_cells:
             if not isinstance(cell, dict):
@@ -244,14 +240,14 @@ class ObservationEncoder:
                     grid[5, gy, gx] = max(grid[5, gy, gx], 0.25 if estate == "inactive" else 1.0)
                 elif etype == "npc":
                     grid[6, gy, gx] = 1.0
-        return grid.copy()
 
     def encode(self, observation: dict[str, Any]) -> np.ndarray:
         """Encode a public observation into a flat float32 feature vector."""
-        scalars = self.encode_scalars(observation)
-        grid_flat = self.encode_grid(observation).reshape(-1)
-        vec = np.concatenate([scalars, grid_flat]).astype(np.float32, copy=False)
-        if self.config.clip_value is not None:
+        # Each caller owns its output, even when vector workers share an encoder.
+        vec = np.zeros(self.feature_dim, dtype=np.float32)
+        self._write_scalars(observation, vec[:NUM_SCALAR_FEATURES])
+        self._write_grid(observation, vec[NUM_SCALAR_FEATURES:].reshape(self.grid_shape))
+        if self.config.clip_value is not None and self.config.clip_value < 1.0:
             np.clip(vec, -self.config.clip_value, self.config.clip_value, out=vec)
         return vec
 
@@ -342,9 +338,7 @@ class EncodedEnvWrapper:
             return base
         return np.concatenate([base, self.slam.encode()]).astype(np.float32, copy=False)
 
-    def reset(
-        self, *, seed: int = 42, options: dict[str, Any] | None = None
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    def reset(self, *, seed: int = 42, options: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         if options is not None:
             observation, info = self.env.reset(seed=seed, options=options)
         else:
@@ -357,9 +351,7 @@ class EncodedEnvWrapper:
         wrapped_info["action_mask"] = discrete_action_mask(observation, mask_blocked_moves=self.mask_blocked_moves)
         return observation, wrapped_info
 
-    def step(
-        self, action: ActionRequest | dict[str, Any]
-    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+    def step(self, action: ActionRequest | dict[str, Any]) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         observation, raw_reward, terminated, truncated, info = self.env.step(action)
         if self.slam is not None:
             action_valid = info.get("action_valid")
@@ -370,9 +362,7 @@ class EncodedEnvWrapper:
             )
         scaled_reward = float(raw_reward) * self.reward_scale
         intrinsic_reward = (
-            self.slam.intrinsic_bonus(self.intrinsic_reward_coef)
-            if (self.slam is not None and self.intrinsic_reward_coef > 0.0)
-            else 0.0
+            self.slam.intrinsic_bonus(self.intrinsic_reward_coef) if (self.slam is not None and self.intrinsic_reward_coef > 0.0) else 0.0
         )
         total_reward = scaled_reward + intrinsic_reward
         if self.reward_clip is not None:

@@ -54,7 +54,7 @@ class FastEmbodiedEnv:
     ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         req = action if isinstance(action, ActionRequest) else ActionRequest.model_validate(action)
         obs_json, reward, terminated, truncated, info_json = self._native.step(
-            json.dumps(req.model_dump(exclude_none=True))
+            req.model_dump_json(exclude_none=True)
         )
         self._done = bool(terminated or truncated)
         return json.loads(obs_json), float(reward), bool(terminated), bool(truncated), json.loads(info_json)
@@ -131,7 +131,7 @@ class FastVecEnv:
     ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
         _ = reset_options_for_seed
         encoded_actions = [
-            json.dumps((a if isinstance(a, ActionRequest) else ActionRequest.model_validate(a)).model_dump(exclude_none=True))
+            (a if isinstance(a, ActionRequest) else ActionRequest.model_validate(a)).model_dump_json(exclude_none=True)
             for a in actions
         ]
         obs_jsons, rewards, term, trunc, info_jsons = self._native.step_all(encoded_actions)

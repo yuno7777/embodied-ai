@@ -107,8 +107,8 @@ class VecEmbodiedEnv:
     @staticmethod
     def stack_encoded(infos: list[dict[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
         """Stack ``encoded_observation`` and ``action_mask`` across all N envs into (N, D) and (N, A)."""
-        obs = np.stack([info["encoded_observation"] for info in infos], axis=0).astype(np.float32)
-        masks = np.stack([info["action_mask"] for info in infos], axis=0).astype(np.float32)
+        obs = np.stack([info["encoded_observation"] for info in infos], axis=0, dtype=np.float32, casting="unsafe")
+        masks = np.stack([info["action_mask"] for info in infos], axis=0, dtype=np.float32, casting="unsafe")
         return obs, masks
 
     def close(self) -> None:
