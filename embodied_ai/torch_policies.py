@@ -32,6 +32,7 @@ class CNNGRUPPOConfig:
     max_grad_norm: float = 0.5
     amp_dtype: str = "bf16"  # "none" | "bf16" | "fp16"
     device: str = "auto"
+    predict_dynamics: bool = False
 
 
 def build_cnn_gru_ppo(config: CNNGRUPPOConfig) -> Any:
@@ -61,14 +62,23 @@ def build_cnn_gru_ppo(config: CNNGRUPPOConfig) -> Any:
             self.gru = nn.GRU(cfg.hidden_dim, cfg.hidden_dim, batch_first=True)
             self.pi_head = nn.Linear(cfg.hidden_dim, cfg.num_actions)
             self.v_head = nn.Linear(cfg.hidden_dim, 1)
+            if cfg.predict_dynamics:
+                # For each candidate action predict reward and successor legal-action logits.
+                self.dynamics = nn.Linear(cfg.hidden_dim, cfg.num_actions * (1 + cfg.num_actions))
 
         def forward(
+            self, grid: Any, scalars: Any, hidden: Any | None = None, action_mask: Any | None = None
+        ) -> tuple[Any, Any, Any]:
+            logits, values, next_hidden, _ = self.predict(grid, scalars, hidden, action_mask)
+            return logits, values, next_hidden
+
+        def predict(
             self,
             grid: Any,
             scalars: Any,
             hidden: Any | None = None,
             action_mask: Any | None = None,
-        ) -> tuple[Any, Any, Any]:
+        ) -> tuple[Any, Any, Any, Any]:
             # grid: (B, T, C, H, W), scalars: (B, T, S)
             bsz, seq = grid.shape[:2]
             feat = self.conv(grid.reshape(bsz * seq, *grid.shape[2:]))
@@ -76,9 +86,12 @@ def build_cnn_gru_ppo(config: CNNGRUPPOConfig) -> Any:
             out, next_hidden = self.gru(fused, hidden)
             logits = self.pi_head(out)
             if action_mask is not None:
-                logits = logits.masked_fill(action_mask <= 0.5, -1e9)
+                logits = logits.float().masked_fill(action_mask <= 0.5, -1e9)
             values = self.v_head(out).squeeze(-1)
-            return logits, values, next_hidden
+            predictions = None
+            if self.cfg.predict_dynamics:
+                predictions = self.dynamics(out).reshape(bsz, seq, self.cfg.num_actions, 1 + self.cfg.num_actions)
+            return logits, values, next_hidden, predictions
 
     device = torch.device("cuda" if (config.device == "auto" and torch.cuda.is_available()) else ("cpu" if config.device == "auto" else config.device))
     model = CNNGRUPPONet(config).to(device)

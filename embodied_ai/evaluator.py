@@ -107,6 +107,7 @@ def evaluate_policy(
     episodes: list[dict[str, Any]] = []
     step_latencies_ms: list[float] = []
     trajectory_rows: list[dict[str, Any]] = []
+    action_counts: Counter[str] = Counter()
     total_invalid_actions = 0
     total_steps = 0
 
@@ -167,6 +168,7 @@ def evaluate_policy(
                 episode_return += raw_reward
                 remaining_rtg -= raw_reward
                 total_steps += 1
+                action_counts[action.type] += 1
                 if info.get("action_valid") is False:
                     episode_invalid += 1
                     total_invalid_actions += 1
@@ -243,6 +245,8 @@ def evaluate_policy(
         "p95_inference_latency_ms": round(p95_infer_ms, 4),
         "inference_hz": round(inference_hz, 2) if inference_hz is not None else None,
         "terminal_reasons": dict(sorted(reasons.items())),
+        "action_counts": dict(sorted(action_counts.items())),
+        "wait_rate": action_counts["wait"] / max(1, total_steps),
         "exported_trajectories": str(export_trajectories_path) if export_trajectories_path is not None else None,
         "episode_results": episodes,
     }
