@@ -33,6 +33,7 @@ maze = [
 
 [project.scripts]
 embodied-ai = "embodied_ai.cli:main"
+embodied = "embodied_ai.launch:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -761,7 +761,7 @@ impl Environment {
             repeated_actions: 0,
             delayed_sensor_frame: None,
         };
-        environment.record_visible_discoveries(&mut vec![]);
+        environment.record_visible_discoveries(&environment.observe().visible_cells, &mut vec![]);
         Ok(environment)
     }
     fn event(&mut self, kind: &str, message: impl Into<String>) -> Event {
@@ -820,16 +820,13 @@ impl Environment {
         self.last_invalid = Some(key);
         out.push(self.event("InvalidAction", msg));
     }
-    fn record_visible_discoveries(&mut self, out: &mut Vec<Event>) {
-        let entities = self
-            .observe()
-            .visible_cells
-            .into_iter()
-            .flat_map(|cell| cell.entities)
+    fn record_visible_discoveries(&mut self, cells: &[VisibleCell], out: &mut Vec<Event>) {
+        for entity in cells
+            .iter()
+            .flat_map(|cell| &cell.entities)
             .filter(|entity| matches!(entity.kind.as_str(), "door" | "item" | "hazard" | "npc"))
-            .map(|entity| (entity.kind, entity.id))
-            .collect::<Vec<_>>();
-        for (kind, id) in entities {
+        {
+            let (kind, id) = (&entity.kind, &entity.id);
             let discovery_key = format!("{kind}:{id}");
             if self.discoveries.insert(discovery_key.clone()) {
                 self.first_discovery_steps.insert(discovery_key, self.step);
@@ -1319,20 +1316,32 @@ impl Environment {
     }
 
     pub fn step(&mut self, action: Action) -> StepResult {
-        let mut out = vec![];
+        let (observation, reward, reward_breakdown, events) = self.advance(action);
+        StepResult {
+            observation,
+            reward,
+            reward_breakdown,
+            events,
+            done: self.done,
+            terminal_reason: self.terminal_reason.clone(),
+            step_number: self.step,
+            simulation_time: self.simulation_time,
+            metrics: self.metrics(),
+        }
+    }
+
+    /// The numeric training transport consumes no evaluator snapshot. State and
+    /// events still advance identically, so metrics remain available on demand.
+    pub fn step_for_training(&mut self, action: Action) -> (Observation, i32) {
+        let (observation, reward, _, _) = self.advance(action);
+        (observation, reward)
+    }
+
+    fn advance(&mut self, action: Action) -> (Observation, i32, RewardBreakdown, Vec<Event>) {
+        let mut out = Vec::new();
         if self.done {
             out.push(self.event("RunAlreadyTerminal", "Run is terminal."));
-            return StepResult {
-                observation: self.observe(),
-                reward: 0,
-                reward_breakdown: RewardBreakdown::default(),
-                done: true,
-                terminal_reason: self.terminal_reason.clone(),
-                events: out,
-                step_number: self.step,
-                simulation_time: self.simulation_time,
-                metrics: self.metrics(),
-            };
+            return (self.observe(), 0, RewardBreakdown::default(), out);
         }
         self.step += 1;
         let action_kind = match &action {
@@ -1863,7 +1872,13 @@ impl Environment {
             self.terminal_reason = Some("time_limit".into());
             out.push(self.event("RunTimedOut", "Simulation time limit reached."));
         }
-        self.record_visible_discoveries(&mut out);
+        let mut observation = self.observe();
+        let before_discovery = out.len();
+        self.record_visible_discoveries(&observation.visible_cells, &mut out);
+        // A delayed sensor must retain the previous tick's messages as well as its cells.
+        if out.len() != before_discovery && self.observation_mode != ObservationMode::Delayed {
+            observation.recent_events = self.recent_perceived_events();
+        }
         let shaping_bonus = if self.reward_config.distance_shaping_weight > 0 {
             match (shaping_before, self.goal_distance_potential()) {
                 (Some(before), Some(after)) => {
@@ -1899,17 +1914,7 @@ impl Environment {
             + reward_breakdown.invalid_action_penalty
             + reward_breakdown.hazard_penalty
             + reward_breakdown.terminal;
-        StepResult {
-            observation: self.observe(),
-            reward,
-            reward_breakdown,
-            done: self.done,
-            terminal_reason: self.terminal_reason.clone(),
-            events: out,
-            step_number: self.step,
-            simulation_time: self.simulation_time,
-            metrics: self.metrics(),
-        }
+        (observation, reward, reward_breakdown, out)
     }
 }
 
@@ -2962,6 +2967,46 @@ mod tests {
         assert!(
             matches!(invalid_route.validate(), Err(SimError::Scenario(message)) if message.contains("routes require"))
         );
+    }
+
+    #[test]
+    fn numeric_steps_preserve_observations_and_evaluator_state() {
+        use ObservationMode::*;
+        for mode in [
+            Normal,
+            Minimal,
+            Rich,
+            Delayed,
+            Oracle,
+            DirectionalFov,
+            Noisy,
+        ] {
+            let mut full = Environment::new_with_observation_mode(s(), 42, mode).unwrap();
+            let mut numeric = Environment::new_with_observation_mode(s(), 42, mode).unwrap();
+            numeric.run_id = full.run_id;
+            for tick in 0..=full.scenario.max_steps {
+                let action = if tick < 3 {
+                    Action::Move {
+                        direction: Direction::East,
+                    }
+                } else {
+                    Action::Wait
+                };
+                let result = full.step(action.clone());
+                let (obs, reward) = numeric.step_for_training(action);
+                assert_eq!(reward, result.reward);
+                assert_eq!(numeric.done, result.done);
+                assert_eq!(numeric.terminal_reason, result.terminal_reason);
+                let expected = serde_json::to_value(full.observe()).unwrap();
+                assert_eq!(serde_json::to_value(obs).unwrap(), expected);
+                assert_eq!(serde_json::to_value(result.observation).unwrap(), expected);
+                assert_eq!(
+                    serde_json::to_value(numeric.metrics()).unwrap(),
+                    serde_json::to_value(result.metrics).unwrap()
+                );
+            }
+            assert!(numeric.done);
+        }
     }
 
     #[test]

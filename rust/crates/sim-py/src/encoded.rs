@@ -135,16 +135,16 @@ struct Lane {
 impl Lane {
     fn advance(&mut self, slot: usize, row: &mut [f32]) {
         let action = self.choices[slot].take().expect("validated action");
-        let result = self.env.step(action);
+        let (observation, reward) = self.env.step_for_training(action);
         self.trace.push(slot as u8);
-        self.choices = encode(&result.observation, row);
-        let truncated = result.done
+        self.choices = encode(&observation, row);
+        let truncated = self.env.done
             && matches!(
-                result.terminal_reason.as_deref(),
+                self.env.terminal_reason.as_deref(),
                 Some("timeout" | "time_limit" | "client_timeout" | "token_budget_exhausted")
             );
-        row[WIDTH - 3] = result.reward as f32;
-        row[WIDTH - 2] = (result.done && !truncated) as u8 as f32;
+        row[WIDTH - 3] = reward as f32;
+        row[WIDTH - 2] = (self.env.done && !truncated) as u8 as f32;
         row[WIDTH - 1] = truncated as u8 as f32;
     }
     fn valid(&self, slot: usize) -> bool {
