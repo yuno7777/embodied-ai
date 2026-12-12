@@ -12,6 +12,7 @@ data/smoke*/
 data/runs/*
 !data/runs/.gitkeep
 data/checkpoints/
+data/arena-memory/
 data/exports/
 rust/crates/data/runs/
 .antigravity/
