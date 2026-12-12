@@ -17,6 +17,7 @@ use sim_core::{
     },
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
@@ -332,7 +333,7 @@ struct ControlStats {
     simulation_latency_us: Vec<u64>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Replay {
+struct ReplayData<'a> {
     /// Schema version for durable replay files and the replay HTTP response.
     #[serde(default = "default_replay_version")]
     replay_version: u32,
@@ -354,18 +355,21 @@ struct Replay {
     #[serde(default)]
     reward_config: RewardConfig,
     snapshot: WorldSnapshot,
-    events: Vec<Event>,
+    events: Cow<'a, [Event]>,
     #[serde(default)]
-    timeline: Vec<WorldSnapshot>,
+    timeline: Cow<'a, [WorldSnapshot]>,
     #[serde(default)]
-    observations: Vec<Observation>,
+    observations: Cow<'a, [Observation]>,
     #[serde(default)]
-    decisions: Vec<DecisionRecord>,
+    decisions: Cow<'a, [DecisionRecord]>,
     #[serde(default)]
-    actions: Vec<Action>,
+    actions: Cow<'a, [Action]>,
     #[serde(default)]
     control: ControlStats,
 }
+
+// Deserialization owns the history. A checkpoint borrows it while holding the run lock.
+type Replay = ReplayData<'static>;
 
 const REPLAY_VERSION: u32 = 1;
 
@@ -401,32 +405,26 @@ struct BenchmarkSummary {
     total_output_tokens: Option<u64>,
 }
 
-fn replay_for(
-    env: &Environment,
-    world_manifest: Option<&WorldManifest>,
-    timeline: &[WorldSnapshot],
-    observations: &[Observation],
-    decisions: &[DecisionRecord],
-    actions: &[Action],
-    control: ControlStats,
-) -> Replay {
-    Replay {
-        replay_version: REPLAY_VERSION,
-        seed: env.seed,
-        scenario_id: env.scenario.id.clone(),
-        scenario_version: env.scenario.version,
-        max_steps: env.scenario.max_steps,
-        observation_mode: env.observation_mode,
-        engine_version: "rust-v1".into(),
-        world_manifest: world_manifest.cloned(),
-        reward_config: env.reward_config.clone(),
-        snapshot: env.snapshot(),
-        events: env.events.clone(),
-        timeline: timeline.to_vec(),
-        observations: observations.to_vec(),
-        decisions: decisions.to_vec(),
-        actions: actions.to_vec(),
-        control,
+impl<'a> PersistenceInput<'a> {
+    fn into_replay(self) -> ReplayData<'a> {
+        ReplayData {
+            replay_version: REPLAY_VERSION,
+            seed: self.env.seed,
+            scenario_id: self.env.scenario.id.clone(),
+            scenario_version: self.env.scenario.version,
+            max_steps: self.env.scenario.max_steps,
+            observation_mode: self.env.observation_mode,
+            engine_version: "rust-v1".into(),
+            world_manifest: self.world_manifest.cloned(),
+            reward_config: self.env.reward_config.clone(),
+            snapshot: self.env.snapshot(),
+            events: Cow::Borrowed(&self.env.events),
+            timeline: Cow::Borrowed(self.timeline),
+            observations: Cow::Borrowed(self.observations),
+            decisions: Cow::Borrowed(self.decisions),
+            actions: Cow::Borrowed(self.actions),
+            control: self.control,
+        }
     }
 }
 
@@ -476,35 +474,19 @@ fn scenario() -> Scenario {
 fn persist_to(directory: &FsPath, input: PersistenceInput<'_>) -> Result<(), String> {
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("cannot create replay directory: {error}"))?;
-    let records = input
-        .env
-        .events
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("cannot serialize event log: {error}"))?
-        .join("\n");
-    std::fs::write(
-        directory.join(format!("{}.jsonl", input.env.run_id)),
-        format!("{records}\n"),
-    )
-    .map_err(|error| format!("cannot write event log: {error}"))?;
-    let replay = replay_for(
-        input.env,
-        input.world_manifest,
-        input.timeline,
-        input.observations,
-        input.decisions,
-        input.actions,
-        input.control,
-    );
-    let encoded = serde_json::to_vec_pretty(&replay)
+    let id = input.env.run_id;
+    let mut records = Vec::new();
+    for event in &input.env.events {
+        serde_json::to_writer(&mut records, event)
+            .map_err(|error| format!("cannot serialize event log: {error}"))?;
+        records.push(b'\n');
+    }
+    std::fs::write(directory.join(format!("{id}.jsonl")), records)
+        .map_err(|error| format!("cannot write event log: {error}"))?;
+    let encoded = serde_json::to_vec(&input.into_replay())
         .map_err(|error| format!("cannot serialize replay: {error}"))?;
-    std::fs::write(
-        directory.join(format!("{}.replay.json", input.env.run_id)),
-        encoded,
-    )
-    .map_err(|error| format!("cannot write replay: {error}"))?;
+    std::fs::write(directory.join(format!("{id}.replay.json")), encoded)
+        .map_err(|error| format!("cannot write replay: {error}"))?;
     Ok(())
 }
 fn persistence_error(error: String) -> (StatusCode, String) {
@@ -669,7 +651,7 @@ async fn create(
     Ok((
         StatusCode::CREATED,
         Json(
-            serde_json::json!({"run_id":id,"observation":observation,"snapshot":snapshot,"world_manifest":generated_manifest,"reward_config":reward_config}),
+            serde_json::json!({"run_id":id,"observation":observation,"snapshot":snapshot,"world_manifest":generated_manifest,"reward_config":reward_config,"supports_decision_step":true}),
         ),
     ))
 }
@@ -735,11 +717,11 @@ async fn replay(
             world_manifest: r.world_manifest.clone(),
             reward_config: r.env.reward_config.clone(),
             snapshot: r.env.snapshot(),
-            events: r.env.events.clone(),
-            timeline: r.history.clone(),
-            observations: r.observations.clone(),
-            decisions: r.decisions.clone(),
-            actions: r.actions.clone(),
+            events: Cow::Owned(r.env.events.clone()),
+            timeline: Cow::Owned(r.history.clone()),
+            observations: Cow::Owned(r.observations.clone()),
+            decisions: Cow::Owned(r.decisions.clone()),
+            actions: Cow::Owned(r.actions.clone()),
             control: r.control_snapshot(),
         })
     } else {
@@ -808,7 +790,7 @@ async fn restore_replay(
     .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
     let mut history = vec![env.snapshot()];
     let mut observations = vec![env.observe()];
-    for action in &saved.actions {
+    for action in saved.actions.iter() {
         let result = env.step(action.clone());
         history.push(env.snapshot());
         observations.push(result.observation);
@@ -846,8 +828,8 @@ async fn restore_replay(
         paused: false,
         history,
         observations,
-        decisions: saved.decisions,
-        actions: saved.actions,
+        decisions: saved.decisions.into_owned(),
+        actions: saved.actions.into_owned(),
         control: saved.control,
         controller: Controller::Provider,
         control_phase: ControlPhase::Provider,
@@ -890,7 +872,7 @@ async fn benchmarks(State(state): State<AppState>) -> Json<BenchmarkSummary> {
     for replay in saved_replays_in(&state.run_dir) {
         records
             .entry(replay.snapshot.run_id)
-            .or_insert((replay.snapshot, replay.decisions));
+            .or_insert((replay.snapshot, replay.decisions.into_owned()));
     }
     let total_runs = records.len();
     let completed = records
@@ -1085,11 +1067,7 @@ async fn stop_run(
     }
     Ok(Json(snapshot))
 }
-async fn record_decision(
-    Path(id): Path<Uuid>,
-    State(state): State<AppState>,
-    Json(input): Json<DecisionInput>,
-) -> Result<Json<DecisionRecord>, (StatusCode, String)> {
+fn validate_decision(input: &DecisionInput) -> Result<(), (StatusCode, String)> {
     if input.decision_summary.chars().count() > 500 {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1134,6 +1112,28 @@ async fn record_decision(
             ));
         }
     }
+    Ok(())
+}
+
+fn decision_record(input: DecisionInput, step: u32) -> DecisionRecord {
+    DecisionRecord {
+        step,
+        action: input.action.0,
+        decision_summary: input.decision_summary,
+        provider: input.provider,
+        model: input.model,
+        latency_ms: input.latency_ms,
+        token_usage: input.token_usage,
+        agent_metadata: input.agent_metadata,
+    }
+}
+
+async fn record_decision(
+    Path(id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(input): Json<DecisionInput>,
+) -> Result<Json<DecisionRecord>, (StatusCode, String)> {
+    validate_decision(&input)?;
     let handle = state
         .get_run(id)
         .await
@@ -1142,16 +1142,7 @@ async fn record_decision(
     if run.env.done {
         return Err((StatusCode::CONFLICT, "run is terminal".into()));
     }
-    let decision = DecisionRecord {
-        step: run.env.step.saturating_add(1),
-        action: input.action.0,
-        decision_summary: input.decision_summary,
-        provider: input.provider,
-        model: input.model,
-        latency_ms: input.latency_ms,
-        token_usage: input.token_usage,
-        agent_metadata: input.agent_metadata,
-    };
+    let decision = decision_record(input, run.env.step.saturating_add(1));
     run.decisions.push(decision.clone());
     state
         .persist_record(&run, false)
@@ -1164,6 +1155,25 @@ async fn record_decision(
     }
     Ok(Json(decision))
 }
+// One lock and one checkpoint per provider action. Keep the separate endpoints
+// for interactive clients which display a decision before applying it.
+async fn decision_step(
+    Path(id): Path<Uuid>,
+    State(state): State<AppState>,
+    Json(input): Json<DecisionInput>,
+) -> Result<Json<StepResult>, StatusCode> {
+    validate_decision(&input).map_err(|(status, _)| status)?;
+    let handle = state.get_run(id).await.ok_or(StatusCode::NOT_FOUND)?;
+    let mut run = handle.lock().await;
+    if run.paused || run.env.done {
+        return Err(StatusCode::CONFLICT);
+    }
+    let decision = decision_record(input, run.env.step.saturating_add(1));
+    let action = decision.action.clone();
+    run.decisions.push(decision);
+    apply_step(&state, &mut run, action, true)
+}
+
 async fn step(
     Path(id): Path<Uuid>,
     State(state): State<AppState>,
@@ -1174,6 +1184,16 @@ async fn step(
     if run.paused || run.env.done {
         return Err(StatusCode::CONFLICT);
     };
+    apply_step(&state, &mut run, action, false)
+}
+
+fn apply_step(
+    state: &AppState,
+    run: &mut RunRecord,
+    action: Action,
+    has_decision: bool,
+) -> Result<Json<StepResult>, StatusCode> {
+    let id = run.env.run_id;
     let control_started = Instant::now();
     run.actions.push(action.clone());
     let result = run.env.step(action);
@@ -1189,20 +1209,24 @@ async fn step(
     }
     let snapshot_needed =
         state.persist_mode != PersistMode::None || state.updates.receiver_count() > 0;
-    let latest_snapshot = if snapshot_needed {
+    if snapshot_needed {
         let snap = run.env.snapshot();
-        run.history.push(snap.clone());
+        run.history.push(snap);
         run.observations.push(result.observation.clone());
-        Some(snap)
-    } else {
-        None
-    };
+    }
     let is_terminal = run.env.done;
     state
-        .persist_record(&run, is_terminal)
+        .persist_record(run, is_terminal)
         .map_err(|error| persistence_error(error).0)?;
-    if state.updates.receiver_count() > 0 {
-        let snap = latest_snapshot.unwrap_or_else(|| run.env.snapshot());
+    if snapshot_needed && state.updates.receiver_count() > 0 {
+        if has_decision {
+            let _ = state.updates.send((
+                id,
+                serde_json::json!({"type":"agent_decision","decision":run.decisions.last()})
+                    .to_string(),
+            ));
+        }
+        let snap = run.history.last().expect("snapshot just recorded");
         let _ = state.updates.send((
             id,
             serde_json::json!({"type":"simulation_event","result":result,"snapshot":snap})
@@ -1295,6 +1319,7 @@ fn app(state: AppState) -> Router {
         .route("/api/runs/{id}/provider-error", post(provider_error))
         .route("/api/runs/{id}/stop", post(stop_run))
         .route("/api/runs/{id}/decision", post(record_decision))
+        .route("/api/runs/{id}/decision-step", post(decision_step))
         .route("/api/runs/{id}/events", get(events))
         .route("/api/runs/{id}/replay", get(replay))
         .route("/api/replays", get(archived_replays))
@@ -1640,7 +1665,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(term_dir.join(format!("{id2}.replay.json")).exists());
+        let saved = saved_replay_in(&term_dir, id2).unwrap();
+        assert_eq!(saved.actions.len(), 2);
+        assert_eq!(saved.timeline.len(), 3);
+        assert_eq!(saved.observations.len(), 3);
+        assert!(saved.snapshot.done);
+        let log = std::fs::read_to_string(term_dir.join(format!("{id2}.jsonl"))).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(serde_json::json!(events), serde_json::json!(saved.events));
         let _ = std::fs::remove_dir_all(&term_dir);
     }
 
@@ -2201,6 +2236,61 @@ mod tests {
             .unwrap();
         let replay_json = serde_json::from_slice::<serde_json::Value>(&replay_body).unwrap();
         assert_eq!(replay_json["reward_config"]["terminal_success"], 50);
+    }
+
+    #[tokio::test]
+    async fn decision_step_validates_before_mutation_and_emits_ordered_updates() {
+        let dir = std::env::temp_dir().join(format!("combined-{}", Uuid::new_v4()));
+        let state = AppState::with_config(PersistMode::Step, dir.clone());
+        let (_, Json(created)) = create(State(state.clone()), None).await.unwrap();
+        assert_eq!(created["supports_decision_step"], true);
+        let id: Uuid = created["run_id"].as_str().unwrap().parse().unwrap();
+        let mut updates = state.updates.subscribe();
+        let input = |confidence: f64| {
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "action":{"type":"wait"}, "provider":"scripted", "decision_summary":"Wait.",
+                    "agent_metadata":{"confidence":confidence}
+                }))
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            decision_step(Path(id), State(state.clone()), input(1.5))
+                .await
+                .unwrap_err(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let handle = state.get_run(id).await.unwrap();
+        handle.lock().await.paused = true;
+        assert_eq!(
+            decision_step(Path(id), State(state.clone()), input(0.8))
+                .await
+                .unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        handle.lock().await.paused = false;
+        let Json(result) = decision_step(Path(id), State(state), input(0.8))
+            .await
+            .unwrap();
+        assert_eq!(result.step_number, 1);
+        let saved = saved_replay_in(&dir, id).unwrap();
+        assert_eq!(saved.decisions.len(), 1);
+        assert_eq!(saved.decisions[0].step, 1);
+        assert_eq!(saved.actions.len(), 1);
+        assert_eq!(
+            serde_json::json!(saved.actions[0]),
+            serde_json::json!(saved.decisions[0].action)
+        );
+        for kind in ["agent_decision", "simulation_event"] {
+            let (run_id, msg) = updates.try_recv().unwrap();
+            assert_eq!(run_id, id);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&msg).unwrap()["type"],
+                kind
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
