@@ -1,4 +1,5 @@
 """Fixed-memory NumPy ring replay buffer for deterministic off-policy RL."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -144,6 +145,57 @@ class ReplayBuffer:
         return path
 
 
+class _SumTree:
+    """Proportional masses. Unused leaves have zero probability."""
+
+    def __init__(self, capacity: int) -> None:
+        self.offset = 1 << (capacity - 1).bit_length()
+        self.nodes = np.zeros(2 * self.offset, dtype=np.float64)
+
+    def set(self, indices: np.ndarray, masses: np.ndarray) -> None:
+        nodes = self.nodes
+        positions = self.offset + indices
+        nodes[positions] = masses
+        while positions[0] > 1:
+            positions //= 2
+            left = positions * 2
+            nodes[positions] = nodes[left] + nodes[left + 1]
+
+    def put(self, index: int, mass: float) -> None:
+        i = self.offset + index
+        nodes = self.nodes
+        nodes[i] = mass
+        while i > 1:
+            i //= 2
+            nodes[i] = nodes[2 * i] + nodes[2 * i + 1]
+
+    def sample(self, size: int, count: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+        total = self.nodes[1]
+        leaves = self.nodes[self.offset : self.offset + size]
+        if not np.isfinite(total) or total <= 0:
+            return rng.choice(size, count, replace=False), np.full(count, 1.0 / size)
+        # Rejection of duplicates gives sequential sampling without replacement.
+        # Use a bounded dense fallback for highly concentrated distributions.
+        positions = np.ones(count, dtype=np.int64)
+        residual = rng.random(count) * total
+        while positions[0] < self.offset:
+            positions *= 2
+            left = self.nodes[positions]
+            right = (residual >= left) & (self.nodes[positions + 1] > 0)
+            residual -= right * left
+            positions += right
+        selected = positions - self.offset
+        _, first = np.unique(selected, return_index=True)
+        if len(first) != count:
+            selected = selected[np.sort(first)]
+            remaining = leaves.copy()
+            remaining[selected] = 0
+            remaining /= remaining.sum()
+            more = rng.choice(size, count - len(first), replace=False, p=remaining)
+            selected = np.concatenate((selected, more))
+        return selected, leaves[selected] / total
+
+
 class PrioritizedReplayBuffer(ReplayBuffer):
     """Proportional Prioritized Experience Replay (PER) with annealed IS weights.
 
@@ -179,6 +231,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self.beta_frames = int(beta_frames)
         self.priority_eps = float(priority_eps)
         self._priorities = np.zeros(capacity, dtype=np.float64)
+        # At small capacities NumPy's dense sampler costs less than tree traversal.
+        self._tree = _SumTree(capacity) if capacity >= 16384 else None
         self._max_priority = 1.0
         self._sample_calls = 0
 
@@ -199,6 +253,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         idx = self._ptr
         super().add(observation, action, reward, next_observation, terminated, next_action_mask)
         self._priorities[idx] = self._max_priority
+        if self._tree is not None:
+            self._tree.put(idx, max(self._max_priority, self.priority_eps) ** self.alpha)
 
     def sample(self, batch_size: int, rng: np.random.Generator) -> PrioritizedTransitionBatch:
         if batch_size < 1:
@@ -206,16 +262,16 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         if self._size < batch_size:
             raise ValueError(f"cannot sample batch_size={batch_size} from buffer with size={self._size}")
         self._sample_calls += 1
-        active = self._priorities[: self._size]
-        scaled = np.power(np.maximum(active, self.priority_eps), self.alpha)
-        total = float(np.sum(scaled))
-        if not np.isfinite(total) or total <= 0.0:
-            probs = np.full(self._size, 1.0 / float(self._size), dtype=np.float64)
+        if self._tree is not None and self._size >= 16384:
+            indices, selected_probs = self._tree.sample(self._size, batch_size, rng)
         else:
-            probs = scaled / total
-        indices = rng.choice(self._size, size=batch_size, replace=False, p=probs)
-        beta = self.current_beta
-        raw_weights = np.power(self._size * probs[indices], -beta)
+            active = self._priorities[: self._size]
+            scaled = np.power(np.maximum(active, self.priority_eps), self.alpha)
+            total = float(np.sum(scaled))
+            probs = scaled / total if np.isfinite(total) and total > 0 else np.full(self._size, 1.0 / self._size)
+            indices = rng.choice(self._size, size=batch_size, replace=False, p=probs)
+            selected_probs = probs[indices]
+        raw_weights = np.power(self._size * selected_probs, -self.current_beta)
         max_w = float(np.max(raw_weights))
         weights = (raw_weights / max_w if max_w > 0.0 else np.ones_like(raw_weights)).astype(np.float32)
         return PrioritizedTransitionBatch(
@@ -236,12 +292,18 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             raise ValueError("indices and td_errors must be 1-D arrays of equal length")
         if not np.all(np.isfinite(errors)):
             raise ValueError("td_errors must be finite")
+        if not idx.size:
+            return
+        if np.any(idx < 0) or np.any(idx >= self._size):
+            raise ValueError("priority indices must refer to active transitions")
         new_priorities = np.abs(errors) + self.priority_eps
         self._priorities[idx] = new_priorities
+        if self._tree is not None:
+            self._tree.set(idx, self._priorities[idx] ** self.alpha)
         self._max_priority = max(self._max_priority, float(np.max(new_priorities)))
 
     def memory_bytes(self) -> int:
-        return super().memory_bytes() + self._priorities.nbytes
+        return super().memory_bytes() + self._priorities.nbytes + (self._tree.nodes.nbytes if self._tree is not None else 0)
 
 
 class NStepTransitionAccumulator:
@@ -315,4 +377,3 @@ class NStepTransitionAccumulator:
             self._emit_oldest()
             pushed += 1
         return pushed
-
