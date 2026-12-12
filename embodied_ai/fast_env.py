@@ -34,6 +34,7 @@ class FastEmbodiedEnv:
             raise RuntimeError(
                 "sim_py extension is not built; run `cd rust/crates/sim-py && maturin develop --release`"
             ) from error
+        self._cycling = bool(generator_config and generator_config.get("cycling_hazards"))
         self._native = sim_py.PyEmbodiedEnv(
             observation_mode=observation_mode,
             generator_config_json=json.dumps(generator_config) if generator_config is not None else None,
@@ -47,7 +48,10 @@ class FastEmbodiedEnv:
         _ = options
         obs_json, info_json = self._native.reset(int(seed))
         self._done = False
-        return json.loads(obs_json), json.loads(info_json)
+        info = json.loads(info_json)
+        if self._cycling and not info["world_manifest"]["generator_config"].get("cycling_hazards"):
+            raise RuntimeError("rebuild sim_py to enable cycling hazards")
+        return json.loads(obs_json), info
 
     def step(
         self, action: ActionRequest | dict[str, Any]

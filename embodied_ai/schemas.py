@@ -72,6 +72,7 @@ class WorldGeneratorConfig(BaseModel):
     max_rooms: int = Field(ge=2, le=5)
     hazard_kinds: list[Literal["electrical", "fire", "toxic_gas"]] = Field(min_length=1)
     multi_key_chain: bool = False
+    cycling_hazards: bool = False
 
     @model_validator(mode="after")
     def validate_bounds(self) -> WorldGeneratorConfig:
