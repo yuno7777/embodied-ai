@@ -111,3 +111,52 @@ policy difference. For each split it also reports the exact two-sided binomial
 p-value based only on discordant paired outcomes. Interpret that as a compact
 fixed-seed comparison statistic, not proof of a general capability difference;
 use repeated studies for stronger claims.
+
+## Runtime comparison
+
+Run from the repository root after installing the Python package. Use a dedicated server because the full benchmark creates real runs. For a comparable CPU test, limit OpenBLAS to one thread before launching Python.
+
+```sh
+# Bash
+export OPENBLAS_NUM_THREADS=1
+python -m scripts.benchmark_runtime --server-url http://127.0.0.1:8080 --repeats 7
+```
+
+```powershell
+# PowerShell
+$env:OPENBLAS_NUM_THREADS = "1"
+python -m scripts.benchmark_runtime --server-url http://127.0.0.1:8080 --repeats 7
+```
+
+Omit `--server-url` to run only the first four CPU workloads. On systems with Make, `make run-release` and `make benchmark-runtime` run the server and the full benchmark in separate terminals.
+
+### Measurements
+
+The table shows median elapsed time per operation across three alternating rounds per checkout. Each round took the median of seven repetitions after warmup. Both revisions ran on the same Linux x86-64 host with Python 3.12.16, NumPy 2.5.5, one OpenBLAS thread, Rust 1.100.1 release builds and `SIM_PERSIST_MODE=step`. The baseline used the same harness and dependencies with the original source on PYTHONPATH. Rerun on the target machine before making capacity estimates.
+
+| Workload | Base b137f35 | Updated | Speedup |
+| --- | ---: | ---: | ---: |
+| Linear world model fit, 64 transitions, 353 features | 8.378 ms | 1.039 ms | 8.07× |
+| MPC decision, 8 actions, 16 rollouts each, horizon 3 | 2.352 ms | 1.019 ms | 2.31× |
+| Encode 49 cells, mask and resolve an action | 104.6 µs | 61.0 µs | 1.71× |
+| Sample 128 transitions from 4,096 uniformly | 43.8 µs | 32.7 µs | 1.34× |
+| Scripted HTTP episode, 25 steps | 79.49 ms | 37.87 ms | 2.10× |
+| Export 250 versioned JSONL rows | 49.88 ms | 20.00 ms | 2.49× |
+
+The episode includes client creation, status checks, decision recording, simulation and replay persistence. It excludes server startup, CLI import and dataset export. Export uses ten copies of one episode. The scripted policy escaped the survival room at step 25 with seed 42 in all 54 runs, including warmups and export preparation. Replay contents matched after omitting run and event IDs, timestamps and control statistics. Median replay JSON size fell from 398,360 to 196,529 bytes with compact encoding. Workload sizes, persistence mode, hardware and BLAS threading can change these results. The batched planner trades additional working memory for fewer model calls.
+
+### Compatibility and native execution
+
+New runs advertise `supports_decision_step` when the server accepts `POST /api/runs/{id}/decision-step`. The request uses the existing decision body and returns the usual step result. The server validates the decision and applies its action under one lock with one checkpoint. In this mode `step_latency_ms` includes recording the decision. Older servers and resumed runs use the separate endpoints. The runner never retries an ambiguous combined write.
+
+To run generated worlds in process, activate a Python virtual environment and build the optional extension from the repository root.
+
+```sh
+python -m pip install -e ".[native]"
+cd rust/crates/sim-py
+maturin develop --release --locked
+cd ../../..
+python -m scripts.bench_throughput --skip-http --steps 1000 --num-envs 8
+```
+
+The native benchmark runs wait actions in generated worlds. Its throughput is separate from the scripted HTTP measurement. Use the server for catalog scenarios, browser observation and durable replays.
