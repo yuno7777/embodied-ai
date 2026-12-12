@@ -343,16 +343,16 @@ class TrajectoryStep(BaseModel):
             raise ValueError("research snapshots must be recorded as a before/after pair")
         return self
 
-def validate_trajectory_record(record: dict) -> None:
+def validate_trajectory_record(record: dict) -> TrajectoryStep | None:
     """Validate declared trajectory versions; absent versions identify legacy rows."""
     if not isinstance(record, dict):
         raise ValueError("trajectory records must be JSON objects")
     if "trajectory_schema_version" not in record:
-        return
+        return None
     version = record["trajectory_schema_version"]
     if type(version) is not int or version != 1:
         raise ValueError("unsupported trajectory_schema_version")
-    TrajectoryStep.model_validate(record)
+    return TrajectoryStep.model_validate(record)
 
 
 class RunMetadata(BaseModel):
