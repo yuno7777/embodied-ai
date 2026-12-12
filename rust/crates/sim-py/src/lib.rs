@@ -2,10 +2,14 @@
 //!
 //! Build locally with:
 //! `cd rust/crates/sim-py && maturin develop --release`
+mod encoded;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use sim_core::generator::{WorldGenerator, WorldGeneratorConfig};
 use sim_core::{Action, Environment, ObservationMode, RewardConfig};
+
+type StepRow = (String, f64, bool, bool, String);
+type VectorOutput = (Vec<String>, Vec<f64>, Vec<bool>, Vec<bool>, Vec<String>);
 
 fn parse_mode(mode: &str) -> PyResult<ObservationMode> {
     match mode {
@@ -16,7 +20,9 @@ fn parse_mode(mode: &str) -> PyResult<ObservationMode> {
         "noisy" => Ok(ObservationMode::Noisy),
         "directional_fov" => Ok(ObservationMode::DirectionalFov),
         "delayed" => Ok(ObservationMode::Delayed),
-        _ => Err(PyValueError::new_err(format!("unsupported observation_mode: {mode}"))),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported observation_mode: {mode}"
+        ))),
     }
 }
 
@@ -71,8 +77,8 @@ impl PyEmbodiedEnv {
             self.reward_config.clone(),
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let obs_json =
-            serde_json::to_string(&env.observe()).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let obs_json = serde_json::to_string(&env.observe())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let info_json = serde_json::to_string(&serde_json::json!({
             "run_id": env.run_id.to_string(),
             "seed": seed,
@@ -121,7 +127,13 @@ impl PyEmbodiedEnv {
             }
         }))
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok((obs_json, f64::from(result.reward), terminated, truncated, info_json))
+        Ok((
+            obs_json,
+            f64::from(result.reward),
+            terminated,
+            truncated,
+            info_json,
+        ))
     }
 }
 
@@ -174,7 +186,11 @@ impl PyVecEnv {
         })
     }
 
-    fn reset_all(&mut self, py: Python<'_>, seeds: Vec<u64>) -> PyResult<(Vec<String>, Vec<String>)> {
+    fn reset_all(
+        &mut self,
+        py: Python<'_>,
+        seeds: Vec<u64>,
+    ) -> PyResult<(Vec<String>, Vec<String>)> {
         if seeds.len() != self.num_envs {
             return Err(PyValueError::new_err("seeds length must match num_envs"));
         }
@@ -183,31 +199,32 @@ impl PyVecEnv {
         let gen_cfg = self.generator_config.clone();
         let stride = self.num_envs as u64;
 
-        let built: Result<Vec<(Environment, String, String, u64)>, String> = py.allow_threads(|| {
-            let generator = WorldGenerator::new(gen_cfg).map_err(|e| e.to_string())?;
-            let mut out = Vec::with_capacity(seeds.len());
-            for seed in seeds {
-                let manifest = generator.generate(seed).map_err(|e| e.to_string())?;
-                let env = Environment::new_with_reward_config(
-                    manifest.scenario.clone(),
-                    seed,
-                    mode,
-                    reward_cfg.clone(),
-                )
-                .map_err(|e| e.to_string())?;
-                let obs = serde_json::to_string(&env.observe()).map_err(|e| e.to_string())?;
-                let info = serde_json::to_string(&serde_json::json!({
-                    "run_id": env.run_id.to_string(),
-                    "seed": seed,
-                    "world_manifest": manifest,
-                    "reward_config": reward_cfg,
-                    "observation_mode": mode,
-                }))
-                .map_err(|e| e.to_string())?;
-                out.push((env, obs, info, seed + stride));
-            }
-            Ok(out)
-        });
+        let built: Result<Vec<(Environment, String, String, u64)>, String> =
+            py.allow_threads(|| {
+                let generator = WorldGenerator::new(gen_cfg).map_err(|e| e.to_string())?;
+                let mut out = Vec::with_capacity(seeds.len());
+                for seed in seeds {
+                    let manifest = generator.generate(seed).map_err(|e| e.to_string())?;
+                    let env = Environment::new_with_reward_config(
+                        manifest.scenario.clone(),
+                        seed,
+                        mode,
+                        reward_cfg.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let obs = serde_json::to_string(&env.observe()).map_err(|e| e.to_string())?;
+                    let info = serde_json::to_string(&serde_json::json!({
+                        "run_id": env.run_id.to_string(),
+                        "seed": seed,
+                        "world_manifest": manifest,
+                        "reward_config": reward_cfg,
+                        "observation_mode": mode,
+                    }))
+                    .map_err(|e| e.to_string())?;
+                    out.push((env, obs, info, seed + stride));
+                }
+                Ok(out)
+            });
 
         let built = built.map_err(PyRuntimeError::new_err)?;
         let mut obs_out = Vec::with_capacity(self.num_envs);
@@ -222,17 +239,18 @@ impl PyVecEnv {
         Ok((obs_out, info_out))
     }
 
-    fn step_all(
-        &mut self,
-        py: Python<'_>,
-        actions_json: Vec<String>,
-    ) -> PyResult<(Vec<String>, Vec<f64>, Vec<bool>, Vec<bool>, Vec<String>)> {
+    fn step_all(&mut self, py: Python<'_>, actions_json: Vec<String>) -> PyResult<VectorOutput> {
         if actions_json.len() != self.num_envs {
-            return Err(PyValueError::new_err("actions_json length must match num_envs"));
+            return Err(PyValueError::new_err(
+                "actions_json length must match num_envs",
+            ));
         }
         let actions: Vec<Action> = actions_json
             .iter()
-            .map(|raw| serde_json::from_str::<Action>(raw).map_err(|e| PyValueError::new_err(e.to_string())))
+            .map(|raw| {
+                serde_json::from_str::<Action>(raw)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))
+            })
             .collect::<PyResult<_>>()?;
 
         let auto_reset = self.auto_reset;
@@ -244,7 +262,7 @@ impl PyVecEnv {
         let dones = &mut self.dones;
         let next_seeds = &mut self.next_seeds;
 
-        let stepped: Result<Vec<(String, f64, bool, bool, String)>, String> = py.allow_threads(|| {
+        let stepped: Result<Vec<StepRow>, String> = py.allow_threads(|| {
             let generator = WorldGenerator::new(gen_cfg).map_err(|e| e.to_string())?;
             let mut results = Vec::with_capacity(actions.len());
             for (i, action) in actions.into_iter().enumerate() {
@@ -258,7 +276,9 @@ impl PyVecEnv {
                 let truncated = res.done
                     && matches!(
                         res.terminal_reason.as_deref(),
-                        Some("timeout" | "time_limit" | "client_timeout" | "token_budget_exhausted")
+                        Some(
+                            "timeout" | "time_limit" | "client_timeout" | "token_budget_exhausted"
+                        )
                     );
                 let terminated = res.done && !truncated;
                 let invalid = res.events.iter().any(|e| e.kind == "InvalidAction");
@@ -284,7 +304,8 @@ impl PyVecEnv {
                         reward_cfg.clone(),
                     )
                     .map_err(|e| e.to_string())?;
-                    let fresh_obs = serde_json::to_string(&fresh.observe()).map_err(|e| e.to_string())?;
+                    let fresh_obs =
+                        serde_json::to_string(&fresh.observe()).map_err(|e| e.to_string())?;
                     let merged_info = serde_json::to_string(&serde_json::json!({
                         "run_id": fresh.run_id.to_string(),
                         "seed": seed,
@@ -297,12 +318,26 @@ impl PyVecEnv {
                     .map_err(|e| e.to_string())?;
                     envs[i] = Some(fresh);
                     dones[i] = false;
-                    results.push((fresh_obs, f64::from(res.reward), terminated, truncated, merged_info));
+                    results.push((
+                        fresh_obs,
+                        f64::from(res.reward),
+                        terminated,
+                        truncated,
+                        merged_info,
+                    ));
                 } else {
                     dones[i] = res.done;
-                    let obs_str = serde_json::to_string(&res.observation).map_err(|e| e.to_string())?;
-                    let info_str = serde_json::to_string(&step_info_val).map_err(|e| e.to_string())?;
-                    results.push((obs_str, f64::from(res.reward), terminated, truncated, info_str));
+                    let obs_str =
+                        serde_json::to_string(&res.observation).map_err(|e| e.to_string())?;
+                    let info_str =
+                        serde_json::to_string(&step_info_val).map_err(|e| e.to_string())?;
+                    results.push((
+                        obs_str,
+                        f64::from(res.reward),
+                        terminated,
+                        truncated,
+                        info_str,
+                    ));
                 }
             }
             Ok(results)
@@ -329,5 +364,6 @@ impl PyVecEnv {
 fn sim_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEmbodiedEnv>()?;
     m.add_class::<PyVecEnv>()?;
+    m.add_class::<encoded::PyEncodedVecEnv>()?;
     Ok(())
 }
