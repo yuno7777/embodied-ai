@@ -76,7 +76,7 @@ The Survival Room has two connected rooms, a locked exit, key locker, food, wate
 ## Prerequisites
 
 - Python 3.12+
-- Node 20+
+- Node 24.15 or newer in the 24.x series for the observer and its test dependencies
 - Rust stable plus Microsoft C++ Build Tools on Windows for the Rust server
 
 Docker is intentionally not required for the current local setup.
