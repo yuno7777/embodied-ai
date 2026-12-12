@@ -326,7 +326,10 @@ class DuelingDQNPolicy:
 
     @classmethod
     def load(cls, path: Path) -> DuelingDQNPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any]) -> DuelingDQNPolicy:
         if payload.get("version") != 1 or payload.get("algorithm") != cls.name:
             raise ValueError("unsupported Dueling DQN checkpoint")
         policy = cls(DuelingDQNConfig(**payload["config"]))
