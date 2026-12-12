@@ -84,6 +84,8 @@ pub struct WorldGeneratorConfig {
     pub hazard_kinds: Vec<String>,
     #[serde(default)]
     pub multi_key_chain: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cycling_hazards: bool,
 }
 
 fn default_min_rooms() -> u8 {
@@ -111,6 +113,7 @@ impl Default for WorldGeneratorConfig {
             max_rooms: default_max_rooms(),
             hazard_kinds: default_hazard_kinds(),
             multi_key_chain: false,
+            cycling_hazards: false,
         }
     }
 }
@@ -565,14 +568,37 @@ impl WorldGenerator {
                 key_id: None,
                 contents: vec![],
             }],
-            perturbations: vec![Perturbation {
-                id: "hazard_cooldown".into(),
-                step: rng.random_range(4..=12),
-                effect: PerturbationEffect::DeactivateHazard,
-                target_id: "hazard".into(),
-                destination: None,
-                probability_per_mille: 1000,
-            }],
+            perturbations: {
+                let cooldown = rng.random_range(4..=12);
+                let mut changes = vec![Perturbation {
+                    id: "hazard_cooldown".into(),
+                    step: cooldown,
+                    effect: PerturbationEffect::DeactivateHazard,
+                    target_id: "hazard".into(),
+                    destination: None,
+                    probability_per_mille: 1000,
+                }];
+                if self.config.cycling_hazards {
+                    for (index, step) in ((cooldown + 8)..=(width * height * 2) as u32)
+                        .step_by(8)
+                        .enumerate()
+                    {
+                        changes.push(Perturbation {
+                            id: format!("hazard_cycle_{step}"),
+                            step,
+                            effect: if index % 2 == 0 {
+                                PerturbationEffect::ActivateHazard
+                            } else {
+                                PerturbationEffect::DeactivateHazard
+                            },
+                            target_id: "hazard".into(),
+                            destination: None,
+                            probability_per_mille: 1000,
+                        });
+                    }
+                }
+                changes
+            },
             rooms,
             routes: vec![Route {
                 id: "key_to_exit".into(),
@@ -854,6 +880,32 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0].world_hash != pair[1].world_hash)
         );
+    }
+
+    #[test]
+    fn cycling_hazards_alternate_without_changing_layout() {
+        let old = WorldGenerator::new(WorldGeneratorConfig::default())
+            .unwrap()
+            .generate(42)
+            .unwrap();
+        let config = WorldGeneratorConfig {
+            cycling_hazards: true,
+            ..WorldGeneratorConfig::default()
+        };
+        let generator = WorldGenerator::new(config).unwrap();
+        let world = generator.generate(42).unwrap();
+        assert_eq!(world.world_hash, generator.generate(42).unwrap().world_hash);
+        assert_ne!(world.world_hash, old.world_hash);
+        assert_eq!(world.scenario.walls, old.scenario.walls);
+        let changes = &world.scenario.perturbations;
+        assert!(changes.len() > 3);
+        for (i, change) in changes.iter().enumerate() {
+            assert_eq!(change.step, changes[0].step + 8 * i as u32);
+            assert_eq!(
+                matches!(change.effect, PerturbationEffect::ActivateHazard),
+                i % 2 == 1
+            );
+        }
     }
 
     #[test]

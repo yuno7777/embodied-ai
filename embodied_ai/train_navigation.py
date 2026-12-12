@@ -13,7 +13,7 @@ import numpy as np
 
 from .fast_env import FastEmbodiedEnv
 from .navigation import GRID_SHAPE, SCALARS, NavigationMap
-from .observation_encoder import NUM_DISCRETE_ACTIONS, discrete_action_mask, resolve_discrete_action
+from .observation_encoder import NUM_DISCRETE_ACTIONS, discrete_action_mask
 from .torch_policies import CNNGRUPPOConfig, build_cnn_gru_ppo
 from .train_native import _save, _torch
 
@@ -22,6 +22,25 @@ FORMAT = "navigation-v1"
 # Pack each trajectory into one contiguous host buffer for a single device copy.
 ROW_WIDTHS = (int(np.prod(GRID_SHAPE)), SCALARS, NUM_DISCRETE_ACTIONS, 1, 1, NUM_DISCRETE_ACTIONS)
 MASK_SLICE = slice(sum(ROW_WIDTHS[:2]), sum(ROW_WIDTHS[:3]))
+
+
+def challenge(level: str) -> dict[str, Any] | None:
+    if level == "default":
+        return None
+    rooms = {"service": 3, "vault": 4, "cycling": 4}[level]
+    return dict(
+        generator_version=1,
+        min_width=13,
+        max_width=15,
+        min_height=7,
+        max_height=9,
+        max_attempts=16,
+        min_rooms=rooms,
+        max_rooms=rooms,
+        multi_key_chain=True,
+        cycling_hazards=level == "cycling",
+        hazard_kinds=["electrical", "fire", "toxic_gas"],
+    )
 
 
 def layout(stage: str) -> dict[str, int] | None:
@@ -40,12 +59,15 @@ def demonstration(env: FastEmbodiedEnv, seed: int) -> tuple[np.ndarray, bool]:
     rows = []
     while True:
         grid, scalars, mask = memory.features(obs)
+        # Retain the original full candidate set for single-key imitation.
+        # The guarded mask applies at deployment and during PPO.
+        raw_mask = discrete_action_mask(obs)
         slot = memory.plan(obs, mask=mask)
-        obs, reward, term, trunc, info = env.step(resolve_discrete_action(obs, slot))
-        rows.append(np.concatenate((grid.ravel(), scalars, mask, [slot, reward]), dtype=np.float32))
+        obs, reward, term, trunc, info = env.step(memory.action(obs, slot))
+        rows.append(np.concatenate((grid.ravel(), scalars, raw_mask, [slot, reward]), dtype=np.float32))
+        memory.observe(obs, slot)
         if term or trunc:
             break
-        memory.observe(obs, slot)
     # Target the actual successor before reset, including the last transition.
     data = np.stack(rows)
     following = np.vstack((data[1:, MASK_SLICE], discrete_action_mask(obs)))
@@ -99,7 +121,7 @@ def train_navigation(
     history: list[dict[str, Any]] = []
     if resume:
         saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
-        if saved.get("format") != FORMAT or settings != saved["settings"]:
+        if saved.get("finetuning") or saved.get("format") != FORMAT or settings != saved["settings"]:
             raise ValueError("resume needs the original training settings")
         bundle.model.load_state_dict(saved["model"])
         bundle.optimizer.load_state_dict(saved["optimizer"])

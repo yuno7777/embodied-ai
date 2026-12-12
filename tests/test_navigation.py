@@ -81,7 +81,18 @@ def test_curriculum_restart_and_frozen_evaluation(tmp_path, monkeypatch):
 
     native = tmp_path / "dqn.pt"
     train(TrainConfig(envs=4, batch=4, capacity=16, device="cpu"), 16, checkpoint=native)
+    from embodied_ai.finetune_navigation import finetune
+
     before = path.read_bytes()
+    tuned = tmp_path / "tuned.pt"
+    with pytest.raises(ValueError):
+        finetune(path, path)
+    with pytest.raises(ValueError):
+        finetune(path, tuned, start=7999, episodes=2)
+    run = finetune(path, tuned, episodes=1)
+    assert run["env_steps"] > 0 and np.isfinite(run["mean_loss"])
+    updated = torch.load(tuned, weights_only=True, map_location="cpu")
+    assert not torch.equal(updated["model"]["pi_head.weight"], a["model"]["pi_head.weight"])
     report = evaluate_navigation(path, native=[native], count=2)
     assert path.read_bytes() == before
     rows = report["results"]
@@ -93,3 +104,54 @@ def test_curriculum_restart_and_frozen_evaluation(tmp_path, monkeypatch):
     assert rows["map"]["success_rate"] == 1
     assert rows["map"]["wait_rate"] == 0
     assert rows["hybrid"]["success_rate"] == 1
+
+
+@pytest.mark.parametrize("level", ["default", "service", "vault", "cycling"])
+def test_lock_chain_and_hazard_schedule(level):
+    pytest.importorskip("sim_py")
+    from embodied_ai.fast_env import FastEmbodiedEnv
+    from embodied_ai.train_navigation import challenge
+
+    with FastEmbodiedEnv(generator_config=challenge(level)) as env:
+        obs, meta = env.reset(seed=42)
+        changes = meta["world_manifest"]["scenario"]["perturbations"]
+        assert (len(changes) > 1) == (level == "cycling")
+        nav = Navigator("map")
+        opened = []
+        for _ in range(300):
+            action = nav.act(obs)
+            if action.type == "open":
+                opened.append(action.target_id)
+            obs, _, term, trunc, info = env.step(action)
+            assert info["action_valid"]
+            if term or trunc:
+                break
+        assert info["terminal_reason"] == "escaped"
+        assert opened == {"default": ["exit"], "service": ["service_door", "exit"]}.get(level, ["service_door", "vault_door", "exit"])
+
+
+def test_guard_skips_invalid_interactions_and_targets_correct_door():
+    mem = NavigationMap()
+    obs = {
+        "agent": {"inventory": []},
+        "allowed_action_types": ["open", "use_item", "wait"],
+        "visible_cells": [
+            {
+                "terrain": "floor",
+                "relative_position": {"x": 1, "y": 0},
+                "entities": [
+                    {"type": "door", "state": "locked", "id": "exit"},
+                    {"type": "container", "state": "open", "id": "supply_case"},
+                ],
+            }
+        ],
+    }
+    mem.observe(obs)
+    assert not mem.mask(obs)[6]
+    obs["agent"]["inventory"].append("exit_key")
+    mem.observe(obs)
+    assert mem.mask(obs)[6] and not mem.mask(obs)[8]
+    assert mem.action(obs, 6).target_id == "exit"
+    obs["visible_cells"][0]["entities"][0]["state"] = "open"
+    mem.observe(obs)
+    assert not mem.mask(obs)[6]

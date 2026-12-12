@@ -2,6 +2,8 @@
 
 Follow the [native installation steps](native-training.md#install-and-train) first. Run these commands from the project root with the virtual environment active. The Rust extension runs locally without a server or API key.
 
+For multi-key levels, cycling hazards and the live PPO terminal dashboard see [key chains](#key-chains-dynamic-hazards-and-ppo).
+
 ## Train or evaluate
 
 ```sh
@@ -38,3 +40,38 @@ One frozen checkpoint, normal observations, default generated single-key layouts
 | Hybrid | 64/64 | 128/128 | 53.6 | 0% |
 
 The map planner averaged 0.14 ms per decision, compared with 0.53 ms for the hybrid on this CPU. Prefer the map planner for these layouts when latency matters. The learned policy still produced 1.65% invalid actions on the test split. This experiment does not establish generalization to multi-key worlds, shifted sensors or other generators. Reports include per-episode outcomes, Wilson intervals, action counts and SHA-256 fingerprints.
+
+## Key chains, dynamic hazards and PPO
+
+Rebuild the native extension after upgrading. From the repository root run the following in the activated environment.
+
+```sh
+cd rust/crates/sim-py
+maturin develop --locked --release
+cd ../../..
+python -m embodied_ai.eval_navigation --checkpoint data/checkpoints/nav.pt --level service --output data/exports/service.json
+python -m embodied_ai.eval_navigation --checkpoint data/checkpoints/nav.pt --level vault --output data/exports/vault.json
+python -m embodied_ai.eval_navigation --checkpoint data/checkpoints/nav.pt --level cycling --output data/exports/cycling.json
+```
+
+The default task uses one key. Service adds a locked service door. Vault adds a third key and a vault door. Cycling uses the vault layout and switches the hazard back on eight steps after its initial cooldown, alternating every eight steps afterward. All three harder tasks sample electrical, fire and toxic gas hazards. The navigator reads the public goal and tracks landmarks, inventory and open doors to determine the next lock. It restricts interactions to the current key and the correct adjacent door. This rule is specific to generated key puzzles. The generic action resolver and the original DQN and PPO policies remain unchanged.
+
+### Frozen checkpoint comparison after adding interaction guards
+
+The earlier table records the original policy before interaction guards. This run reused its weights and the same 128 seed numbers per configuration (9000–9127). Default is a regression check. The vault and cycling runs share layouts. These are related trials, not independent samples of 512 distinct maps.
+
+| Configuration | Guarded CNN-GRU | Map planner | Hybrid | Hybrid mean steps |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 128/128 | 128/128 | 128/128 | 53.6 |
+| Service | 120/128 | 128/128 | 128/128 | 44.0 |
+| Vault | 120/128 | 128/128 | 128/128 | 42.3 |
+| Cycling | 120/128 | 128/128 | 128/128 | 42.0 |
+
+### Optional PPO fine-tuning
+
+```sh
+python -m embodied_ai.finetune_navigation --checkpoint data/checkpoints/nav.pt --output data/checkpoints/tuned.pt --level vault --episodes 64 --dashboard
+python -m embodied_ai.eval_navigation --checkpoint data/checkpoints/tuned.pt --level vault --output data/exports/tuned-vault.json
+```
+
+The live terminal display shows episode progress, escapes, loss, throughput and estimated time remaining on stderr. The final JSON includes peak memory and the parent checkpoint hash. Each run starts a fresh optimizer, samples only training seeds, scales rewards by 1/100 and makes three clipped PPO passes per episode. Keep the parent checkpoint for comparison. A CPU run on training seeds 1000–1063 changed validation escapes on default, service and vault from 62, 61 and 60 to 61, 62 and 60 out of 64 respectively. This gave no aggregate improvement. Use the original weights unless separate validation supports switching.
