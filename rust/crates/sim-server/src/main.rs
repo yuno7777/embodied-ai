@@ -1479,6 +1479,12 @@ mod tests {
         assert_eq!(partial.control.simulation_latency_us.len(), 3);
         assert_eq!(partial.timeline.len(), 4);
         assert_eq!(partial.observations.len(), 4);
+        let Json(live) = replay(Path(id), State(state.clone())).await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&partial.timeline).unwrap(),
+            serde_json::to_vec(&live.timeline).unwrap(),
+            "archiving must preserve even the least significant bits of metrics"
+        );
         assert_eq!(saved_replays_in(&dir)[0].snapshot.step, 3);
         // Simulate a torn final write. Only complete delimited entries may be read.
         use std::io::Write;
