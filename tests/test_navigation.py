@@ -168,6 +168,8 @@ def test_arena_team_race_memory_and_export(tmp_path):
     warm = match(43, "cycling", "team", tmp_path)
     assert team["remembered"] == race["remembered"] == [0, 0]
     assert min(warm["remembered"]) > 0
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 4 and all(":" not in f.name for f in files)
     assert all(not f["keys"] for f in warm["frames"][0])
     assert team["outcome"] == "Team escaped"
     assert all(a["keys"] == b["keys"] and a["opened"] == b["opened"] for a, b in team["frames"])

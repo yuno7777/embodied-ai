@@ -24,7 +24,11 @@ def remember(path: Path, memory: NavigationMap) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
         json.dump(data, tmp)
-    Path(tmp.name).replace(path)
+    pending = Path(tmp.name)
+    try:
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def recall(path: Path) -> NavigationMap:
@@ -67,7 +71,9 @@ def match(seed: int, level: str, mode: str, memory_dir: Path | None = None) -> d
     initial = json.loads(game.snapshot())
     world = initial["states"][0]
     # Keep player, mode and world namespaces separate. No cache in evaluation.
-    paths = [memory_dir / f"{initial['hash']}-{mode}-{i}.json" for i in range(2)] if memory_dir else []
+    # The generator prefixes the digest with "fnv1a64:", which is invalid on Windows.
+    world_id = initial["hash"].replace(":", "-")
+    paths = [memory_dir / f"{world_id}-{mode}-{i}.json" for i in range(2)] if memory_dir else []
     maps = [recall(p) for p in paths] if paths else [NavigationMap(), NavigationMap()]
     remembered = [len(m.seen) for m in maps]
     frames = [[frame(s, "Ready") for s in initial["states"]]]
