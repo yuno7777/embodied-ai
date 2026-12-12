@@ -83,19 +83,38 @@ class Ring:
     def __init__(self, capacity: int):
         self.capacity = capacity
         self.size = self.ptr = 0
+        self._sample: np.ndarray | None = None
         self.rows = np.empty((capacity, 2 * DIM + ACTIONS + 3), dtype=np.float32)
 
     def append(self, old: Batch, actions: np.ndarray, new: Batch) -> None:
         n = len(actions)
-        idx = (self.ptr + np.arange(n)) % self.capacity
-        self.rows[idx, :DIM] = old.features
-        self.rows[idx, DIM : 2 * DIM] = new.features
-        self.rows[idx, 2 * DIM : -3] = new.masks
-        self.rows[idx, -3] = actions
-        self.rows[idx, -2] = new.rewards
-        self.rows[idx, -1] = new.terminated
+        if n > self.capacity:
+            raise ValueError("tick exceeds replay capacity")
+        # Write contiguous ranges, splitting only when the ring wraps.
+        start = 0
+        while start < n:
+            pos = (self.ptr + start) % self.capacity
+            count = min(n - start, self.capacity - pos)
+            rows = self.rows[pos : pos + count]
+            src = slice(start, start + count)
+            rows[:, :DIM] = old.features[src]
+            rows[:, DIM : 2 * DIM] = new.features[src]
+            rows[:, 2 * DIM : -3] = new.masks[src]
+            rows[:, -3] = actions[src]
+            rows[:, -2] = new.rewards[src]
+            rows[:, -1] = new.terminated[src]
+            start += count
         self.ptr = (self.ptr + n) % self.capacity
         self.size = min(self.capacity, self.size + n)
+
+    def sample(self, rng: np.random.Generator, batch: int) -> np.ndarray:
+        """Borrowed until the next sample. All updates finish before reuse."""
+        indices = rng.choice(self.size, batch, replace=False)
+        if self._sample is None or len(self._sample) != batch:
+            self._sample = np.empty((batch, self.rows.shape[1]), dtype=self.rows.dtype)
+        # choice guarantees valid indices. The default raise mode buffers output.
+        np.take(self.rows, indices, axis=0, out=self._sample, mode="clip")
+        return self._sample
 
     def state(self) -> dict[str, Any]:
         return {"rows": _torch().from_numpy(self.rows[: self.size]), "ptr": self.ptr}
@@ -177,6 +196,8 @@ class Learner:
 
     def forward(self, x: Any, *, target: bool = False) -> Any:
         t = self.torch
+        if self.precision == "none" and not t.is_autocast_enabled(self.device):
+            return (self.target if target else self.model)(x)
         with t.amp.autocast(self.device, dtype=t.bfloat16 if self.precision == "bf16" else t.float16, enabled=self.precision != "none"):
             return (self.target if target else self.model)(x).float()
 
@@ -205,7 +226,7 @@ class Learner:
         # while the sim runs, then commit this batch before sampling again.
         env.step_async(actions)
         if replay.size >= self.batch:
-            data = self.tensor(replay.rows[self.rng.choice(replay.size, self.batch, replace=False)])
+            data = self.tensor(replay.sample(self.rng, self.batch))
             states, successors, masks = data[:, :DIM], data[:, DIM : 2 * DIM], data[:, 2 * DIM : -3]
             with t.no_grad():
                 best = _masked(self.forward(successors), masks).argmax(1, keepdim=True)
@@ -226,8 +247,9 @@ class Learner:
         t = self.torch
         cfg = self.cfg
         records = []
+        timeouts = []
         with t.no_grad():
-            for _ in range(cfg.horizon):
+            for tick in range(cfg.horizon):
                 x, m = self.tensor(obs.features), self.tensor(obs.masks)
                 pred = self.forward(x)
                 dist = t.distributions.Categorical(logits=_masked(pred[:, :-1], m), validate_args=False)
@@ -235,6 +257,11 @@ class Learner:
                 env.step_async(actions.cpu().numpy())
                 old_logp = dist.log_prob(actions)
                 out = env.step_wait()
+                # The next policy call supplies the successor value except at
+                # a timeout (reset replaces it) or the end of this rollout.
+                if tick + 1 < cfg.horizon and out.truncated.any():
+                    # Keep full lane width for consistent matrix kernels on sparse timeouts.
+                    timeouts.append((tick, out.features))
                 records.append(
                     (
                         x,
@@ -242,7 +269,6 @@ class Learner:
                         actions,
                         old_logp,
                         pred[:, -1],
-                        self.tensor(out.features),
                         self.tensor(out.rewards),
                         self.tensor(out.terminated),
                         self.tensor(out.truncated),
@@ -251,8 +277,12 @@ class Learner:
                 self.steps += len(actions)
                 self.episodes += int((out.terminated | out.truncated).sum())
                 obs = env.reset_done()
-            states, masks, acts, logp, values, successors, rews, terms, truncs = (t.stack(col) for col in zip(*records, strict=True))
-            v_next = t.cat([self.forward(chunk)[:, -1] for chunk in successors.flatten(0, 1).split(self.batch)]).view_as(values)
+            states, masks, acts, logp, values, rews, terms, truncs = (t.stack(col) for col in zip(*records, strict=True))
+            v_next = t.empty_like(values)
+            v_next[:-1] = values[1:]
+            for tick, features in timeouts:
+                v_next[tick] = self.forward(self.tensor(features))[:, -1]
+            v_next[-1] = self.forward(self.tensor(out.features))[:, -1]
             adv = _gae(t, rews, values, v_next, terms, truncs, cfg.gamma)
             returns = (adv + values).flatten()
             adv = (adv.flatten() - adv.mean()) / (adv.std(unbiased=False) + 1e-8)
@@ -273,6 +303,7 @@ class Learner:
             path,
             dict(
                 version=1,
+                torch_threads=t.get_num_threads(),
                 config=asdict(self.cfg),
                 device=self.device,
                 precision=self.precision,
@@ -301,6 +332,8 @@ class Learner:
             or (saved["device"], saved["precision"]) != (self.device, self.precision)
         ):
             raise ValueError("resume requires the same training configuration, device and precision")
+        if not self.cuda and saved.get("torch_threads", t.get_num_threads()) != t.get_num_threads():
+            raise ValueError(f"resume CPU training with --threads {saved['torch_threads']} to match the checkpoint")
         self.batch = saved["batch"]
         self.model.load_state_dict(saved["model"])
         self.optimizer.load_state_dict(saved["optimizer"])
@@ -345,6 +378,7 @@ def train(
         elapsed = time.perf_counter() - started
     return dict(
         algorithm=cfg.algorithm,
+        torch_threads=learner.torch.get_num_threads(),
         device=learner.device,
         amp=learner.precision,
         batch=learner.batch,
@@ -365,13 +399,19 @@ def main() -> None:
     parser.add_argument("--amp", choices=["auto", "none", "fp16", "bf16"], default="auto")
     for name in ("envs", "workers", "seed", "batch", "capacity", "horizon", "epochs"):
         parser.add_argument("--" + name, type=int, default=getattr(TrainConfig, name))
+    parser.add_argument("--threads", type=int, help="PyTorch CPU threads (default 1 unless OMP_NUM_THREADS or MKL_NUM_THREADS is set)")
     parser.add_argument("--distributed", action="store_true", help="use torchrun with one learner and one or more Gloo workers")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--resume", type=Path)
     args = vars(parser.parse_args())
+    threads = args.pop("threads")
+    if threads is not None and threads < 1:
+        parser.error("--threads must be positive")
     opts = {k: args.pop(k) for k in ("steps", "checkpoint", "save_every", "resume")}
     try:
+        if threads is not None or not (os.getenv("OMP_NUM_THREADS") or os.getenv("MKL_NUM_THREADS")):
+            _torch().set_num_threads(threads or 1)
         if args["distributed"]:
             _torch()
             import torch.distributed as dist
