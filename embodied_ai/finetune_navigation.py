@@ -15,6 +15,7 @@ from typing import Any
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
 
+from .curriculum import CurriculumScheduler, CurriculumTier
 from .fast_env import FastEmbodiedEnv
 from .navigation import NavigationMap
 from .torch_policies import CNNGRUPPOConfig, build_cnn_gru_ppo, train_cnn_gru_ppo
@@ -43,6 +44,39 @@ class SpatialWorld(FastEmbodiedEnv):
         self.memory.observe(self.obs, slot)
         # Match the value scale used for demonstration training.
         return self._inputs(), reward / 100, term, trunc, info
+
+
+LEVELS = ("default", "service", "vault", "cycling")
+
+
+class ProgressiveWorld:
+    """Switch Rust generator configurations only between episodes."""
+
+    def __init__(self, scheduler: CurriculumScheduler):
+        self.scheduler = scheduler
+        self.world: SpatialWorld | None = None
+        self.level = ""
+
+    def __enter__(self) -> ProgressiveWorld:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        if self.world:
+            self.world.close()
+
+    def reset(self, *, seed: int) -> tuple[dict, dict]:
+        level = self.scheduler.current_tier.name
+        if self.world is None or self.level != level:
+            if self.world:
+                self.world.close()
+            self.world = SpatialWorld(generator_config=challenge(level))
+            self.level = level
+        return self.world.reset(seed=seed)
+
+    def step(self, action: Any) -> tuple[dict, float, bool, bool, dict]:
+        if self.world is None:
+            raise RuntimeError("reset first")
+        return self.world.step(action)
 
 
 def finetune(
@@ -79,17 +113,27 @@ def finetune(
     task = progress.add_task(level, total=episodes, stats="starting")
     start_time = time.monotonic()
     escapes = 0
+    tiers = LEVELS if level == "auto" else (level,)
+    scheduler = CurriculumScheduler([CurriculumTier(name, challenge(name) or {}, 0.8, 10) for name in tiers], window_size=10)
+    stages: list[dict[str, Any]] = []
 
     def report(steps: int, loss: float, reason: str | None) -> None:
         nonlocal escapes
-        escapes += int(reason == "escaped")
+        escaped = reason == "escaped"
+        escapes += int(escaped)
+        name = scheduler.current_tier.name
+        if not stages or stages[-1]["level"] != name:
+            stages.append(dict(level=name, episodes=0, escapes=0))
+        stages[-1]["episodes"] += 1
+        stages[-1]["escapes"] += int(escaped)
+        scheduler.record_outcome(escaped=escaped)
         if dashboard:
             rate = steps / max(time.monotonic() - start_time, 1e-6)
-            progress.update(task, advance=1, stats=f"{escapes} escaped | loss {loss:.4f} | {rate:.0f} steps/s")
+            progress.update(task, description=name, advance=1, stats=f"{escapes} escaped | loss {loss:.4f} | {rate:.0f} steps/s")
 
     with progress if dashboard else nullcontext():
         metrics = train_cnn_gru_ppo(
-            lambda: SpatialWorld(generator_config=challenge(level)),
+            lambda: ProgressiveWorld(scheduler),
             bundle,
             list(range(start, start + episodes)),
             max_steps=400,
@@ -103,6 +147,7 @@ def finetune(
     run = dict(
         parent_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
         level=level,
+        stages=stages,
         start=start,
         episodes=episodes,
         lr=lr,
@@ -118,7 +163,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--level", choices=("default", "service", "vault", "cycling"), default="vault")
+    parser.add_argument("--level", choices=(*LEVELS, "auto"), default="vault")
     parser.add_argument("--dashboard", action="store_true", help="show live training stats on stderr")
     parser.add_argument("--start", type=int, default=1000)
     parser.add_argument("--episodes", type=int, default=64)
