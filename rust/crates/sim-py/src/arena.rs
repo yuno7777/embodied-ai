@@ -1,10 +1,15 @@
 //! Simultaneous two-lane navigation. No actor may see a peer's pending action.
 use super::*;
 use serde_json::json;
+use sim_core::{
+    Pos,
+    motion::{Motion, UNIT, surface},
+};
 
 #[pyclass]
 pub struct PyArena {
     lanes: [Environment; 2],
+    motion: Option<[Motion; 2]>,
     cooperative: bool,
     hash: String,
 }
@@ -12,7 +17,8 @@ pub struct PyArena {
 #[pymethods]
 impl PyArena {
     #[new]
-    fn new(seed: u64, config: &str, cooperative: bool) -> PyResult<Self> {
+    #[pyo3(signature = (seed, config, cooperative, physics=false))]
+    fn new(seed: u64, config: &str, cooperative: bool, physics: bool) -> PyResult<Self> {
         let cfg = serde_json::from_str(config).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let world = WorldGenerator::new(cfg)
             .and_then(|g| g.generate(seed))
@@ -21,20 +27,50 @@ impl PyArena {
             Environment::new(world.scenario.clone(), seed)
                 .map_err(|e| PyValueError::new_err(e.to_string()))
         };
+        let lanes = [lane()?, lane()?];
         Ok(Self {
-            lanes: [lane()?, lane()?],
+            motion: physics.then(|| lanes.each_ref().map(Motion::new)),
+            lanes,
             cooperative,
             hash: world.world_hash,
         })
     }
 
     fn observe(&self) -> String {
-        json!([self.lanes[0].observe(), self.lanes[1].observe()]).to_string()
+        let mut public = json!([self.lanes[0].observe(), self.lanes[1].observe()]);
+        if let Some(motion) = &self.motion {
+            for (i, body) in motion.iter().enumerate() {
+                public[i]["motion"] = json!(body.sensors(&self.lanes[i]));
+            }
+        }
+        public.to_string()
     }
 
     fn snapshot(&self) -> String {
-        json!({"hash":self.hash,"states":[self.lanes[0].snapshot(),self.lanes[1].snapshot()]})
-            .to_string()
+        let mut view =
+            json!({"hash":self.hash,"states":[self.lanes[0].snapshot(),self.lanes[1].snapshot()]});
+        if let Some(motion) = &self.motion {
+            for (i, body) in motion.iter().enumerate() {
+                view["states"][i]["motion"] = json!(body.sensors(&self.lanes[i]));
+            }
+        }
+        view.to_string()
+    }
+
+    /// Observer metadata. Never include the full terrain map in policy inputs.
+    fn terrain(&self) -> PyResult<String> {
+        if self.motion.is_none() {
+            return Err(PyValueError::new_err("enable physics for terrain"));
+        }
+        let env = &self.lanes[0];
+        let rows: Vec<Vec<_>> = (0..env.scenario.height)
+            .map(|y| {
+                (0..env.scenario.width)
+                    .map(|x| surface(env.seed, Pos { x, y }))
+                    .collect()
+            })
+            .collect();
+        Ok(json!({"unit":UNIT,"tiles":rows}).to_string())
     }
 
     fn step(&mut self, actions: &str) -> PyResult<String> {
@@ -68,7 +104,11 @@ impl PyArena {
         let mut rewards = [0; 2];
         for (i, action) in pair.into_iter().enumerate() {
             if let Some(a) = action {
-                rewards[i] = self.lanes[i].step(a).reward;
+                rewards[i] = match &mut self.motion {
+                    Some(bodies) => bodies[i].step(&mut self.lanes[i], a),
+                    None => self.lanes[i].step(a),
+                }
+                .reward;
             }
         }
         if self.cooperative {
