@@ -17,6 +17,17 @@ The trainer runs generated worlds in process, using normal public observations a
 
 The default is 32 environments. DQN step counts must be positive multiples of `--envs`. For PPO use multiples of `--envs` times `--horizon` (default 32). A DQN run needs more transitions than the minibatch size to update its weights. Check `optim_steps` in the JSON result.
 
+### Choose a training batch
+
+```sh
+embodied tune dqn --device cpu --envs 32 --steps 8192 --batches 32 64 128 --repeats 3
+embodied tune ppo --device cuda --amp auto --envs 128 --steps 65536 --batches 128 256 512 1024
+```
+
+Each candidate gets a warmup and fresh, equally seeded training runs. JSON includes median throughput, peak allocated GPU memory, optimizer updates, individual losses and any CUDA out-of-memory skips. Use the reported `fastest_batch` with `embodied train ... --batch N` for a follow-up evaluation. The tuner leaves defaults and checkpoints unchanged. Larger batches can mean fewer PPO updates or a longer DQN warmup. Compare held-out returns before adopting a candidate.
+
+The training CLI uses one PyTorch thread for the small networks unless `OMP_NUM_THREADS` or `MKL_NUM_THREADS` is already set. Override with `--threads N`. The tuner defaults to one thread, so pass matching overrides to both commands. The Python training API leaves thread settings to the caller. New CPU checkpoints record thread count and require it to match on resume because parallel reductions can change weights. For older checkpoints specify the original count manually.
+
 ### Resume
 
 ```sh

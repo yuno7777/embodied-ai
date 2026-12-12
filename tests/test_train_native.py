@@ -49,3 +49,128 @@ def test_cuda_amp_smoke(algorithm):
     assert summary["peak_vram_mib"] > 0
     assert summary["optim_steps"] > 0
     assert math.isfinite(summary["mean_loss"])
+
+
+def test_wrapped_replay_and_borrowed_sample():
+    import numpy as np
+
+    from embodied_ai.native_rollouts import DIM, MASK_END, Batch
+    from embodied_ai.train_native import Ring
+
+    ring = Ring(5)
+    for start in (0, 3):
+        ids = np.arange(start, start + 3)
+        rows = np.broadcast_to(ids[:, None], (3, MASK_END + 3)).astype(np.float32)
+        ring.append(Batch.unpack(rows), ids, Batch.unpack(rows + 1))
+    expected = np.array([5, 1, 2, 3, 4])
+    for col in (0, -3):
+        np.testing.assert_array_equal(ring.rows[:, col], expected)
+    for col in (DIM, -2, 2 * DIM):
+        np.testing.assert_array_equal(ring.rows[:, col], expected + 1)
+    rng = np.random.default_rng(7)
+    first = ring.sample(rng, 3)
+    indices = np.random.default_rng(7).choice(5, 3, replace=False)
+    np.testing.assert_array_equal(first, ring.rows[indices])
+    assert ring.sample(rng, 3) is first
+    assert ring.sample(rng, 4).shape[0] == 4
+
+
+def test_ppo_reuses_values_except_at_timeouts_and_rollout_end(monkeypatch):
+    import numpy as np
+
+    from embodied_ai import train_native as trainer
+    from embodied_ai.native_rollouts import MASK_END, Batch
+
+    def frame(value, timeout=False):
+        rows = np.ones((2, MASK_END + 3), dtype=np.float32)
+        rows[:, 0] = value
+        rows[:, -2:] = 0
+        rows[0, -1] = timeout
+        return Batch.unpack(rows)
+
+    class Env:
+        tick = 0
+
+        def step_async(self, actions):
+            self.tick += 1
+
+        def step_wait(self):
+            return frame(self.tick, self.tick in (1, 3))
+
+        def reset_done(self):
+            batch = self.step_wait()
+            if batch.truncated[0]:
+                batch.features[0, 0] = 99
+            return batch
+
+    learner = trainer.Learner(TrainConfig(algorithm="ppo", envs=2, horizon=3, epochs=1, device="cpu"))
+    original = learner.forward
+    widths = []
+
+    def predict(x):
+        if torch.is_grad_enabled():
+            return original(x)
+        widths.append(len(x))
+        pred = original(x)
+        pred[:, -1] = x[:, 0]
+        return pred
+
+    def check(t, rewards, values, successors, *args):
+        assert successors.tolist() == [[1, 1], [2, 2], [3, 3]]
+        return _gae(t, rewards, values, successors, *args)
+
+    monkeypatch.setattr(learner, "forward", predict)
+    monkeypatch.setattr(trainer, "_gae", check)
+    learner.ppo_rollout(Env(), frame(0))
+    assert widths == [2] * 5
+
+
+def test_resume_detects_cpu_thread_change(tmp_path):
+    path = tmp_path / "checkpoint.pt"
+    cfg = TrainConfig(device="cpu", envs=4)
+    train(cfg, 8, checkpoint=path)
+    data = torch.load(path, weights_only=True)
+    data["torch_threads"] += 1
+    torch.save(data, path)
+    with pytest.raises(ValueError, match="--threads"):
+        train(cfg, 8, resume=path)
+    del data["torch_threads"]
+    torch.save(data, path)
+    assert train(cfg, 8, resume=path)["env_steps"] == 16
+
+
+def test_tuner_rejects_runs_without_updates():
+    from embodied_ai.tune_training import measure
+
+    with pytest.raises(ValueError, match="DQN update"):
+        measure(TrainConfig(batch=64), 64, 1)
+    with pytest.raises(ValueError, match="rollout size"):
+        measure(TrainConfig(algorithm="ppo", batch=2048), 1024, 1)
+
+
+def test_tuner_reports_fastest_and_recovers_from_oom(monkeypatch, capsys):
+    import json
+    import sys
+
+    from embodied_ai import tune_training as tuner
+
+    calls = []
+
+    def fake_train(cfg, steps):
+        calls.append((cfg.batch, steps))
+        if cfg.batch == 128:
+            raise torch.cuda.OutOfMemoryError("synthetic")
+        return {"steps_per_sec": 1000 / cfg.batch, "device": "cuda", "peak_vram_mib": 42}
+
+    monkeypatch.setattr(tuner, "train", fake_train)
+    monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "test")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("cleared"))
+    monkeypatch.setattr(sys, "argv", ["tune", "dqn", "--device", "cuda", "--batches", "128", "64", "32", "--repeats", "2"])
+    tuner.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["fastest_batch"] == 32
+    assert report["out_of_memory"] == [128]
+    assert calls[1] == "cleared"
+    assert calls.count((64, 8192)) == 2
