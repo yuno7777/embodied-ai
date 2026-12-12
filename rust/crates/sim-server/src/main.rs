@@ -1,3 +1,4 @@
+mod journal;
 use axum::{
     Json, Router,
     extract::{
@@ -18,7 +19,7 @@ use sim_core::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::Instant,
@@ -86,6 +87,7 @@ impl<'de> serde::Deserialize<'de> for StrictAction {
 }
 
 struct RunRecord {
+    journal: Option<journal::Cursor>,
     env: Environment,
     /// The exact generated input world, when this run did not come from the catalog.
     /// Keeping it alongside live state makes a replay self-contained.
@@ -124,7 +126,13 @@ impl From<Controller> for ControlPhase {
 }
 impl RunRecord {
     fn control_snapshot_at(&self, now: Instant) -> ControlStats {
-        let mut control = self.control.clone();
+        self.control_since_index(now, 0)
+    }
+    fn control_since_index(&self, now: Instant, start: usize) -> ControlStats {
+        let mut control = ControlStats {
+            simulation_latency_us: self.control.simulation_latency_us[start..].to_vec(),
+            ..self.control
+        };
         let elapsed = now
             .saturating_duration_since(self.control_since)
             .as_millis() as u64;
@@ -158,6 +166,7 @@ struct RunStatus {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistMode {
+    Journal,
     Step,
     Terminal,
     None,
@@ -173,6 +182,7 @@ impl PersistMode {
         if let Ok(raw) = std::env::var("SIM_PERSIST_MODE") {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "none" | "off" | "false" | "0" => return Self::None,
+                "journal" => return Self::Journal,
                 "terminal" | "end" => return Self::Terminal,
                 _ => return Self::Step,
             }
@@ -182,6 +192,7 @@ impl PersistMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Step => "step",
+            Self::Journal => "journal",
             Self::Terminal => "terminal",
             Self::None => "none",
         }
@@ -194,6 +205,8 @@ fn default_run_dir() -> PathBuf {
 }
 #[derive(Clone)]
 struct AppState {
+    completed: Arc<Mutex<VecDeque<Uuid>>>,
+    completed_limit: Option<usize>,
     runs: Arc<RwLock<HashMap<Uuid, Arc<Mutex<RunRecord>>>>>,
     updates: broadcast::Sender<(Uuid, String)>,
     persist_mode: PersistMode,
@@ -201,7 +214,11 @@ struct AppState {
 }
 impl Default for AppState {
     fn default() -> Self {
-        Self::with_config(PersistMode::from_env(), default_run_dir())
+        let mut state = Self::with_config(PersistMode::from_env(), default_run_dir());
+        state.completed_limit = std::env::var("SIM_MAX_COMPLETED_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        state
     }
 }
 impl AppState {
@@ -209,6 +226,8 @@ impl AppState {
         let (updates, _) = broadcast::channel(128);
         Self {
             runs: Arc::default(),
+            completed: Arc::default(),
+            completed_limit: None,
             updates,
             persist_mode,
             run_dir,
@@ -217,29 +236,50 @@ impl AppState {
     async fn get_run(&self, id: Uuid) -> Option<Arc<Mutex<RunRecord>>> {
         self.runs.read().await.get(&id).cloned()
     }
-    fn should_persist(&self, is_terminal: bool) -> bool {
+    async fn persist_record(&self, run: &mut RunRecord, is_terminal: bool) -> Result<(), String> {
+        let id = run.env.run_id;
         match self.persist_mode {
-            PersistMode::Step => true,
-            PersistMode::Terminal => is_terminal,
-            PersistMode::None => false,
+            PersistMode::None => (),
+            PersistMode::Terminal if !is_terminal => (),
+            PersistMode::Journal if !is_terminal && run.journal.is_some() => {
+                journal::append(&self.run_dir, run, run.journal.unwrap())?;
+                run.journal = Some(journal::Cursor::current(run));
+            }
+            _ => {
+                persist_to(
+                    &self.run_dir,
+                    PersistenceInput {
+                        env: &run.env,
+                        world_manifest: run.world_manifest.as_ref(),
+                        timeline: &run.history,
+                        observations: &run.observations,
+                        decisions: &run.decisions,
+                        actions: &run.actions,
+                        control: run.control_snapshot(),
+                    },
+                )?;
+                if self.persist_mode == PersistMode::Journal {
+                    if is_terminal {
+                        // The terminal snapshot takes precedence even after a crash here.
+                        let _ =
+                            std::fs::remove_file(self.run_dir.join(format!("{id}.delta.jsonl")));
+                    } else {
+                        run.journal = Some(journal::Cursor::current(run));
+                    }
+                }
+            }
         }
-    }
-    fn persist_record(&self, run: &RunRecord, is_terminal: bool) -> Result<(), String> {
-        if !self.should_persist(is_terminal) {
-            return Ok(());
+        // Evict only after the configured persistence action has succeeded.
+        if is_terminal && let Some(limit) = self.completed_limit {
+            let mut queue = self.completed.lock().await;
+            queue.push_back(id);
+            if queue.len() > limit
+                && let Some(expired) = queue.pop_front()
+            {
+                self.runs.write().await.remove(&expired);
+            }
         }
-        persist_to(
-            &self.run_dir,
-            PersistenceInput {
-                env: &run.env,
-                world_manifest: run.world_manifest.as_ref(),
-                timeline: &run.history,
-                observations: &run.observations,
-                decisions: &run.decisions,
-                actions: &run.actions,
-                control: run.control_snapshot(),
-            },
-        )
+        Ok(())
     }
 }
 #[derive(Deserialize)]
@@ -354,7 +394,7 @@ struct ReplayData<'a> {
     world_manifest: Option<WorldManifest>,
     #[serde(default)]
     reward_config: RewardConfig,
-    snapshot: WorldSnapshot,
+    snapshot: Cow<'a, WorldSnapshot>,
     events: Cow<'a, [Event]>,
     #[serde(default)]
     timeline: Cow<'a, [WorldSnapshot]>,
@@ -417,7 +457,11 @@ impl<'a> PersistenceInput<'a> {
             engine_version: "rust-v1".into(),
             world_manifest: self.world_manifest.cloned(),
             reward_config: self.env.reward_config.clone(),
-            snapshot: self.env.snapshot(),
+            snapshot: self
+                .timeline
+                .last()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(self.env.snapshot())),
             events: Cow::Borrowed(&self.env.events),
             timeline: Cow::Borrowed(self.timeline),
             observations: Cow::Borrowed(self.observations),
@@ -485,7 +529,9 @@ fn persist_to(directory: &FsPath, input: PersistenceInput<'_>) -> Result<(), Str
         .map_err(|error| format!("cannot write event log: {error}"))?;
     let encoded = serde_json::to_vec(&input.into_replay())
         .map_err(|error| format!("cannot serialize replay: {error}"))?;
-    std::fs::write(directory.join(format!("{id}.replay.json")), encoded)
+    let pending = directory.join(format!("{id}.replay.tmp"));
+    std::fs::write(&pending, encoded)
+        .and_then(|_| std::fs::rename(&pending, directory.join(format!("{id}.replay.json"))))
         .map_err(|error| format!("cannot write replay: {error}"))?;
     Ok(())
 }
@@ -501,6 +547,7 @@ fn saved_replay_in(directory: &FsPath, id: Uuid) -> Option<Replay> {
     std::fs::read(path)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .and_then(|replay| journal::recover(directory, replay))
 }
 fn saved_replays_in(directory: &FsPath) -> Vec<Replay> {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -516,6 +563,7 @@ fn saved_replays_in(directory: &FsPath) -> Vec<Replay> {
         })
         .filter_map(|entry| std::fs::read(entry.path()).ok())
         .filter_map(|raw| serde_json::from_slice(&raw).ok())
+        .filter_map(|r| journal::recover(directory, r))
         .collect()
 }
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -524,6 +572,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "protocol_version": 1,
         "engine": "rust",
         "persist_mode": state.persist_mode.as_str(),
+        "max_completed_runs":state.completed_limit,
     }))
 }
 async fn scenarios() -> Json<Vec<Scenario>> {
@@ -629,6 +678,7 @@ async fn create(
     state.runs.write().await.insert(
         id,
         Arc::new(Mutex::new(RunRecord {
+            journal: None,
             env,
             world_manifest: generated_manifest.clone(),
             paused: false,
@@ -716,7 +766,7 @@ async fn replay(
             engine_version: "rust-v1".into(),
             world_manifest: r.world_manifest.clone(),
             reward_config: r.env.reward_config.clone(),
-            snapshot: r.env.snapshot(),
+            snapshot: Cow::Owned(r.env.snapshot()),
             events: Cow::Owned(r.env.events.clone()),
             timeline: Cow::Owned(r.history.clone()),
             observations: Cow::Owned(r.observations.clone()),
@@ -823,6 +873,7 @@ async fn restore_replay(
     let snapshot = env.snapshot();
     let observation = env.observe();
     let record = RunRecord {
+        journal: None,
         env,
         world_manifest: generated_manifest.clone(),
         paused: false,
@@ -872,7 +923,7 @@ async fn benchmarks(State(state): State<AppState>) -> Json<BenchmarkSummary> {
     for replay in saved_replays_in(&state.run_dir) {
         records
             .entry(replay.snapshot.run_id)
-            .or_insert((replay.snapshot, replay.decisions.into_owned()));
+            .or_insert((replay.snapshot.into_owned(), replay.decisions.into_owned()));
     }
     let total_runs = records.len();
     let completed = records
@@ -991,7 +1042,8 @@ async fn abort(
     run.history.push(snapshot.clone());
     run.observations.push(observation);
     state
-        .persist_record(&run, true)
+        .persist_record(&mut run, true)
+        .await
         .map_err(|error| persistence_error(error).0)?;
     if state.updates.receiver_count() > 0 {
         let _ = state.updates.send((
@@ -1020,7 +1072,8 @@ async fn provider_error(
     run.history.push(snapshot.clone());
     run.observations.push(observation);
     state
-        .persist_record(&run, true)
+        .persist_record(&mut run, true)
+        .await
         .map_err(|error| persistence_error(error).0)?;
     if state.updates.receiver_count() > 0 {
         let _ = state.updates.send((
@@ -1057,7 +1110,8 @@ async fn stop_run(
     run.history.push(snapshot.clone());
     run.observations.push(observation);
     state
-        .persist_record(&run, true)
+        .persist_record(&mut run, true)
+        .await
         .map_err(|error| persistence_error(error).0)?;
     if state.updates.receiver_count() > 0 {
         let _ = state.updates.send((
@@ -1145,7 +1199,8 @@ async fn record_decision(
     let decision = decision_record(input, run.env.step.saturating_add(1));
     run.decisions.push(decision.clone());
     state
-        .persist_record(&run, false)
+        .persist_record(&mut run, false)
+        .await
         .map_err(persistence_error)?;
     if state.updates.receiver_count() > 0 {
         let _ = state.updates.send((
@@ -1171,7 +1226,7 @@ async fn decision_step(
     let decision = decision_record(input, run.env.step.saturating_add(1));
     let action = decision.action.clone();
     run.decisions.push(decision);
-    apply_step(&state, &mut run, action, true)
+    apply_step(&state, &mut run, action, true).await
 }
 
 async fn step(
@@ -1184,10 +1239,10 @@ async fn step(
     if run.paused || run.env.done {
         return Err(StatusCode::CONFLICT);
     };
-    apply_step(&state, &mut run, action, false)
+    apply_step(&state, &mut run, action, false).await
 }
 
-fn apply_step(
+async fn apply_step(
     state: &AppState,
     run: &mut RunRecord,
     action: Action,
@@ -1217,6 +1272,7 @@ fn apply_step(
     let is_terminal = run.env.done;
     state
         .persist_record(run, is_terminal)
+        .await
         .map_err(|error| persistence_error(error).0)?;
     if snapshot_needed && state.updates.receiver_count() > 0 {
         if has_decision {
@@ -1261,7 +1317,8 @@ async fn manual_step(
     run.observations.push(result.observation.clone());
     let is_terminal = run.env.done;
     state
-        .persist_record(&run, is_terminal)
+        .persist_record(&mut run, is_terminal)
+        .await
         .map_err(|error| persistence_error(error).0)?;
     if state.updates.receiver_count() > 0 {
         let _ = state.updates.send((
@@ -1390,6 +1447,85 @@ mod tests {
     use sim_core::Direction;
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn journal_recovers_partial_run_and_compacts_on_completion() {
+        let dir = std::env::temp_dir().join(format!("journal-{}", Uuid::new_v4()));
+        let state = AppState::with_config(PersistMode::Journal, dir.clone());
+        let (_, Json(created)) = create(State(state.clone()), None).await.unwrap();
+        let id: Uuid = created["run_id"].as_str().unwrap().parse().unwrap();
+        let advance = || {
+            decision_step(
+                Path(id),
+                State(state.clone()),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "action":{"type":"wait"},"decision_summary":"Wait.","provider":"scripted"
+                    }))
+                    .unwrap(),
+                ),
+            )
+        };
+        let _ = advance().await.unwrap();
+        let base = dir.join(format!("{id}.replay.json"));
+        let initial = std::fs::read(&base).unwrap();
+        let _ = advance().await.unwrap();
+        let _ = advance().await.unwrap();
+        assert_eq!(initial, std::fs::read(&base).unwrap());
+        let delta = dir.join(format!("{id}.delta.jsonl"));
+        assert_eq!(std::fs::read_to_string(&delta).unwrap().lines().count(), 2);
+        let partial = saved_replay_in(&dir, id).unwrap();
+        assert_eq!(partial.snapshot.step, 3);
+        assert_eq!(partial.decisions.len(), 3);
+        assert_eq!(partial.control.simulation_latency_us.len(), 3);
+        assert_eq!(partial.timeline.len(), 4);
+        assert_eq!(partial.observations.len(), 4);
+        let Json(live) = replay(Path(id), State(state.clone())).await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&partial.timeline).unwrap(),
+            serde_json::to_vec(&live.timeline).unwrap(),
+            "archiving must preserve even the least significant bits of metrics"
+        );
+        assert_eq!(saved_replays_in(&dir)[0].snapshot.step, 3);
+        // Simulate a torn final write. Only complete delimited entries may be read.
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&delta)
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        let fresh = AppState::with_config(PersistMode::Journal, dir.clone());
+        let (_, Json(resumed)) = restore_replay(Path(id), State(fresh)).await.unwrap();
+        assert_eq!(resumed["snapshot"]["step"], 3);
+        let _ = abort(Path(id), State(state)).await.unwrap();
+        assert!(!delta.exists());
+        let saved = saved_replay_in(&dir, id).unwrap();
+        assert!(saved.snapshot.done);
+        assert_eq!(saved.decisions.len(), 3);
+        assert_eq!(saved.timeline.len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_limit_preserves_live_worlds_and_archived_replays() {
+        let dir = std::env::temp_dir().join(format!("retention-{}", Uuid::new_v4()));
+        let mut state = AppState::with_config(PersistMode::Terminal, dir.clone());
+        state.completed_limit = Some(1);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (_, Json(row)) = create(State(state.clone()), None).await.unwrap();
+            ids.push(row["run_id"].as_str().unwrap().parse::<Uuid>().unwrap());
+        }
+        for id in &ids[1..] {
+            let _ = abort(Path(*id), State(state.clone())).await.unwrap();
+        }
+        assert!(state.get_run(ids[0]).await.is_some());
+        assert!(state.get_run(ids[1]).await.is_none());
+        assert!(state.get_run(ids[2]).await.is_some());
+        let Json(saved) = replay(Path(ids[1]), State(state)).await.unwrap();
+        assert!(saved.snapshot.done);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn persistence_reports_an_unusable_replay_directory() {
         let env = Environment::new(bundled_scenario(), 1).unwrap();

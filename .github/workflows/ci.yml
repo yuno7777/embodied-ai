@@ -81,3 +81,59 @@ jobs:
         run: npm run test
       - name: Production build
         run: npm run build
+
+  native-training:
+    name: Native training (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      RAYON_NUM_THREADS: "2"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install CPU training dependencies
+        run: |
+          python -m pip install -e ".[dev,native]"
+          python -m pip install torch==2.9.1+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Validate and build the native extension
+        working-directory: rust/crates/sim-py
+        run: |
+          cargo fmt --check
+          cargo clippy --locked -- -D warnings
+          maturin build --locked --release --out dist --interpreter python
+      - name: Exercise native environments and trainers
+        run: |
+          python -m pip install --no-index --find-links rust/crates/sim-py/dist sim-py
+          python -c "from sim_py import PyEncodedVecEnv; import torch"
+          python -m pytest -q tests/test_native_rollouts.py tests/test_train_native.py
+      - name: Compare distributed restart with uninterrupted local training
+        if: runner.os == 'Linux'
+        env:
+          GLOO_SOCKET_IFNAME: lo
+        run: |
+          torchrun --standalone --nproc-per-node=3 -m embodied_ai.train_native dqn --distributed --envs 8 --steps 1024 --checkpoint first.pt
+          torchrun --standalone --nproc-per-node=3 -m embodied_ai.train_native dqn --distributed --envs 8 --steps 128 --resume first.pt --checkpoint resumed.pt
+          python -m embodied_ai.train_native dqn --envs 8 --steps 1152 --checkpoint local.pt
+          python - <<'PY'
+          import torch
+          a, b = [torch.load(name, map_location="cpu", weights_only=True) for name in ("local.pt", "resumed.pt")]
+          assert a["worlds"] == b["worlds"]
+          assert torch.equal(a["replay"]["rows"], b["replay"]["rows"])
+          for key in a["model"]:
+              assert torch.equal(a["model"][key], b["model"][key])
+          PY

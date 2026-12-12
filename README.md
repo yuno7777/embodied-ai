@@ -107,6 +107,8 @@ python -m scripts.benchmark_runtime --server-url http://127.0.0.1:8080
 
 The default saves a resumable replay after every step. For training, set `SIM_PERSIST_MODE=terminal` before starting the server to save only completed episodes, or `none` to skip replay files entirely. Neither option saves mid-episode checkpoints. See [runtime measurements and native setup](docs/benchmarking.md#runtime-comparison) for reproducible settings and limitations.
 
+For batched training without a server or API key, see [native Double DQN and PPO](docs/native-training.md). The guide covers CPU and CUDA setup, checkpoint recovery, distributed workers, throughput measurements and the optional server replay journal.
+
 ## Run individual processes
 
 Start all three as independent background processes, with health checks and logs under `data/local-processes/`:
