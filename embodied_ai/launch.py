@@ -17,6 +17,7 @@ COMMANDS = {
     "evaluate": "eval_navigation",
     "finetune": "finetune_navigation",
     "throughput": "benchmark_native",
+    "tune": "tune_training",
 }
 
 

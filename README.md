@@ -99,6 +99,7 @@ embodied doctor --json --require native
 embodied throughput --envs 1 32 128 --ticks 128 --repeats 5
 embodied arena --help
 embodied train --help
+embodied tune --help
 embodied train-navigation --help
 embodied evaluate --help
 embodied finetune --help
