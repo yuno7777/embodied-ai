@@ -98,6 +98,7 @@ appropriate PyTorch wheel in the environment and verify with `embodied doctor --
 embodied doctor --json --require native
 embodied throughput --envs 1 32 128 --ticks 128 --repeats 5
 embodied arena --help
+embodied arena --physics --seed 43 --output data/exports/terrain.html
 embodied train --help
 embodied tune --help
 embodied train-navigation --help

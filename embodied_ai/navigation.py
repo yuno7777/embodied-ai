@@ -53,7 +53,11 @@ class NavigationMap:
     def observe(self, obs: dict[str, Any], previous: int | None = None) -> None:
         # Only issue moves through adjacent visible, passable terrain in normal
         # mode. Do not advance odometry on a publicly reported collision.
-        if previous is not None and previous < 4 and self._moved(obs):
+        if "motion" in obs:
+            crossed = obs["motion"]["crossed"]
+            if crossed is not None:
+                self.pose = neighbors(self.pose)[("north", "south", "east", "west").index(crossed)]
+        elif previous is not None and previous < 4 and self._moved(obs):
             self.pose = neighbors(self.pose)[previous]
         self.visits[self.pose] += 1
         inventory = obs["agent"]["inventory"]

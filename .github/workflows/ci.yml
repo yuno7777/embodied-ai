@@ -122,7 +122,12 @@ jobs:
           embodied doctor --require native --require ml --json
           embodied throughput --native-only --envs 1 8 --ticks 4 --repeats 1
           embodied tune dqn --device cpu --envs 8 --steps 128 --batches 16 32 --repeats 1
-          python -m pytest -q tests/test_native_rollouts.py tests/test_train_native.py tests/test_navigation.py
+          python -m pytest -q tests/test_native_rollouts.py tests/test_train_native.py tests/test_navigation.py tests/test_motion.py
+      - name: Exercise offline arena replay in Chrome
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install "playwright>=1.50,<2"
+          python -m scripts.check_arena_viewer
       - name: Compare distributed restart with uninterrupted local training
         if: runner.os == 'Linux'
         env:
