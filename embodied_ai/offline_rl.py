@@ -175,7 +175,10 @@ class BehaviorCloningPolicy:
 
     @classmethod
     def load(cls, path: Path) -> BehaviorCloningPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any]) -> BehaviorCloningPolicy:
         if payload.get("version") != 1 or payload.get("algorithm") != cls.name:
             raise ValueError("unsupported Behavior Cloning checkpoint")
         policy = cls(BehaviorCloningConfig(**payload["config"]))
@@ -449,7 +452,10 @@ class IQLPolicy:
 
     @classmethod
     def load(cls, path: Path) -> IQLPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any]) -> IQLPolicy:
         if payload.get("version") != 1 or payload.get("algorithm") != cls.name:
             raise ValueError("unsupported IQL checkpoint")
         policy = cls(IQLConfig(**payload["config"]))
@@ -716,7 +722,10 @@ class DecisionTransformerPolicy:
 
     @classmethod
     def load(cls, path: Path) -> DecisionTransformerPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any]) -> DecisionTransformerPolicy:
         if payload.get("version") != 1 or payload.get("algorithm") != cls.name:
             raise ValueError("unsupported Decision Transformer checkpoint")
         policy = cls(DecisionTransformerConfig(**payload["config"]))

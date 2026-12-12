@@ -76,7 +76,7 @@ The Survival Room has two connected rooms, a locked exit, key locker, food, wate
 ## Prerequisites
 
 - Python 3.12+
-- Node 20+
+- Node 24.15 or newer in the 24.x series for the observer and its test dependencies
 - Rust stable plus Microsoft C++ Build Tools on Windows for the Rust server
 
 Docker is intentionally not required for the current local setup.
@@ -90,6 +90,23 @@ npm install --prefix frontend/observer
 
 Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini. Never commit that file.
 
+## Fast local runs
+
+After installing the Python package, start an optimized server from the repository root in Bash or PowerShell. The first build compiles the Rust dependencies.
+
+```sh
+cd rust
+cargo run --locked --release -p sim-server
+```
+
+In another terminal at the repository root, run a repeatable benchmark without an API key.
+
+```sh
+python -m scripts.benchmark_runtime --server-url http://127.0.0.1:8080
+```
+
+The default saves a resumable replay after every step. For training, set `SIM_PERSIST_MODE=terminal` before starting the server to save only completed episodes, or `none` to skip replay files entirely. Neither option saves mid-episode checkpoints. See [runtime measurements and native setup](docs/benchmarking.md#runtime-comparison) for reproducible settings and limitations.
+
 ## Run individual processes
 
 Start all three as independent background processes, with health checks and logs under `data/local-processes/`:
@@ -98,7 +115,7 @@ Start all three as independent background processes, with health checks and logs
 .\scripts\start-local.ps1
 ```
 
-Pass `-NoBrowser` for a headless launch. The commands below remain available when you want each process in its own terminal.
+The Windows launcher builds the optimized Rust server by default. Pass `-DebugBuild` for a faster development build or `-NoBrowser` to skip opening a browser. The commands below remain available when you want each process in its own terminal.
 
 Terminal 1 (authoritative Rust API):
 

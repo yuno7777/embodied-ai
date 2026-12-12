@@ -4,5 +4,6 @@ $msvc = Get-ChildItem $vsRoot -Directory | Sort-Object Name -Descending | Select
 $sdk = Get-ChildItem $sdkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
 if (-not $msvc -or -not $sdk) { throw 'MSVC Build Tools and Windows SDK are required for Rust builds.' }
 $env:PATH = "$($msvc.FullName)\bin\Hostx64\x64;$env:PATH"
-$env:PATH = "C:\Users\Abhi\.cargo\bin;$env:PATH"
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$env:PATH = "$(Join-Path $cargoHome 'bin');$env:PATH"
 $env:LIB = "$($sdk.FullName)\um\x64;$($sdk.FullName)\ucrt\x64;$($msvc.FullName)\lib\x64"

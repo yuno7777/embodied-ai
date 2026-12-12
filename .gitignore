@@ -17,3 +17,9 @@ rust/crates/data/runs/
 .antigravity/
 desktop.ini
 *.lnk
+
+.venv/
+*.egg-info/
+build/
+dist/
+rust/crates/sim-py/target/

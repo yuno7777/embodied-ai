@@ -3,32 +3,46 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
-import pandas as pd
+from .schemas import validate_trajectory_record
 
-from .schemas import TrajectoryStep, validate_trajectory_record
+
+def _encode_row(record: dict[str, Any], *, parquet: bool = False) -> tuple[str, dict[str, Any] | None]:
+    step = validate_trajectory_record(record)
+    if step is None:
+        return json.dumps(record, default=str), record if parquet else None
+    return step.model_dump_json(), step.model_dump(mode="json") if parquet else None
 
 
 def export_jsonl(records: list[dict[str, Any]], path: Path) -> Path:
-    for record in records:
-        validate_trajectory_record(record)
-    records = [
-        TrajectoryStep.model_validate(record).model_dump(mode="json")
-        if record.get("trajectory_schema_version") == 1 else record
-        for record in records
-    ]
+    """Validate and stream one row at a time, replacing the destination only on success."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(json.dumps(row, default=str) for row in records) + ("\n" if records else ""), encoding="utf-8")
+    temp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+    try:
+        with temp:
+            for record in records:
+                line, _ = _encode_row(record)
+                temp.write(line + "\n")
+        Path(temp.name).replace(path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
     return path
+
 
 def export_parquet(records: list[dict[str, Any]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    import pandas as pd
+
     pd.DataFrame(records).to_parquet(path, index=False)
     return path
 
+
 def export_csv(records: list[dict[str, Any]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    import pandas as pd
+
     pd.DataFrame(records).to_csv(path, index=False)
     return path
 
@@ -62,16 +76,12 @@ class StreamingTrajectoryWriter:
         self.shard_paths: list[Path] = []
 
     def write(self, record: dict[str, Any]) -> None:
-        validate_trajectory_record(record)
-        row = (
-            TrajectoryStep.model_validate(record).model_dump(mode="json")
-            if record.get("trajectory_schema_version") == 1
-            else record
-        )
-        self._jsonl_handle.write(json.dumps(row, default=str) + "\n")
-        self._buffer.append(row)
+        line, row = _encode_row(record, parquet=self.write_parquet_shards)
+        self._jsonl_handle.write(line + "\n")
+        if row is not None:
+            self._buffer.append(row)
         self.total_records += 1
-        if len(self._buffer) >= self.shard_size:
+        if len(self._buffer) >= self.shard_size or (row is None and self.total_records % self.shard_size == 0):
             self.flush()
 
     def flush(self) -> None:
@@ -79,13 +89,12 @@ class StreamingTrajectoryWriter:
         if not self._buffer:
             return
         if self.write_parquet_shards:
+            import pandas as pd
+
             shard_idx = len(self.shard_paths)
             shard_path = self.output_dir / f"{self.stem}.part-{shard_idx:05d}.parquet"
             serialized = [
-                {
-                    key: (json.dumps(val, default=str) if isinstance(val, (dict, list)) else val)
-                    for key, val in row.items()
-                }
+                {key: (json.dumps(val, default=str) if isinstance(val, (dict, list)) else val) for key, val in row.items()}
                 for row in self._buffer
             ]
             pd.DataFrame(serialized).to_parquet(shard_path, index=False)
@@ -93,15 +102,18 @@ class StreamingTrajectoryWriter:
         self._buffer.clear()
 
     def close(self) -> None:
-        self.flush()
         if not self._jsonl_handle.closed:
-            self._jsonl_handle.close()
+            try:
+                self.flush()
+            finally:
+                self._jsonl_handle.close()
 
     def __enter__(self) -> StreamingTrajectoryWriter:
         return self
 
     def __exit__(self, *_args: object) -> None:
         self.close()
+
 
 def world_model_transitions(records: list[dict[str, Any]], *, include_privileged_state: bool = False) -> list[dict[str, Any]]:
     """Build ordered `(observation, action, next_observation)` examples.
@@ -131,10 +143,14 @@ def world_model_transitions(records: list[dict[str, Any]], *, include_privileged
         step = record.get("step")
         if not (
             next_record is not None
-            and isinstance(record.get("run_id"), str) and record["run_id"]
-            and not record.get("done") and record.get("terminal_reason") is None
-            and type(step) is int and step > 0
-            and type(next_record.get("step")) is int and next_record["step"] == step + 1
+            and isinstance(record.get("run_id"), str)
+            and record["run_id"]
+            and not record.get("done")
+            and record.get("terminal_reason") is None
+            and type(step) is int
+            and step > 0
+            and type(next_record.get("step")) is int
+            and next_record["step"] == step + 1
             and step_counts[(record["run_id"], step)] == 1
             and step_counts[(record["run_id"], step + 1)] == 1
         ):
@@ -151,14 +167,14 @@ def world_model_transitions(records: list[dict[str, Any]], *, include_privileged
             "observation_t_plus_1": record.get("next_observation", successor.get("observation")),
             "reward_t": record.get("reward"),
             "reward_breakdown_t": record.get("reward_breakdown"),
-            "terminated_t": bool(record.get("done")) and record.get("terminal_reason") not in {"timeout", "time_limit", "client_timeout", "token_budget_exhausted"},
-            "truncated_t": bool(record.get("done")) and record.get("terminal_reason") in {"timeout", "time_limit", "client_timeout", "token_budget_exhausted"},
+            "terminated_t": bool(record.get("done"))
+            and record.get("terminal_reason") not in {"timeout", "time_limit", "client_timeout", "token_budget_exhausted"},
+            "truncated_t": bool(record.get("done"))
+            and record.get("terminal_reason") in {"timeout", "time_limit", "client_timeout", "token_budget_exhausted"},
         }
         if include_privileged_state:
             transition["privileged_state_t"] = record.get("research_snapshot")
-            transition["privileged_state_t_plus_1"] = record.get(
-                "next_research_snapshot", successor.get("research_snapshot")
-            )
+            transition["privileged_state_t_plus_1"] = record.get("next_research_snapshot", successor.get("research_snapshot"))
         transitions.append(transition)
     return transitions
 
@@ -167,37 +183,25 @@ def summarize_world_model_dataset(records: list[dict[str, Any]]) -> dict[str, An
     """Report lightweight completeness and coverage facts for exported transitions."""
     transitions = world_model_transitions(records)
     action_counts = Counter(
-        str(record.get("chosen_action", {}).get("type", "unknown"))
-        for record in records
-        if isinstance(record.get("chosen_action"), dict)
+        str(record.get("chosen_action", {}).get("type", "unknown")) for record in records if isinstance(record.get("chosen_action"), dict)
     )
     terminal_reasons = Counter(
-        str(record.get("terminal_reason"))
-        for record in records
-        if record.get("done") and record.get("terminal_reason") is not None
+        str(record.get("terminal_reason")) for record in records if record.get("done") and record.get("terminal_reason") is not None
     )
     observation_modes = Counter(str(record.get("observation_mode", "unknown")) for record in records)
     policy_state_modes = Counter(str(record.get("policy_state_mode", "unknown")) for record in records)
     metadata_records: list[dict[str, Any]] = [
         metadata for record in records if isinstance((metadata := record.get("agent_metadata")), dict)
     ]
-    metadata_field_counts = Counter(
-        field for metadata in metadata_records for field in metadata if isinstance(field, str)
-    )
-    planner_metadata_records = sum(
-        isinstance(metadata.get("planner"), dict) for metadata in metadata_records
-    )
+    metadata_field_counts = Counter(field for metadata in metadata_records for field in metadata if isinstance(field, str))
+    planner_metadata_records = sum(isinstance(metadata.get("planner"), dict) for metadata in metadata_records)
     policy_state_by_run: dict[str, set[str]] = {}
     for record in records:
         run_id = record.get("run_id")
         if run_id is not None:
             policy_state_by_run.setdefault(str(run_id), set()).add(str(record.get("policy_state_mode", "unknown")))
-    paired_snapshots = sum(
-        "research_snapshot" in record and "next_research_snapshot" in record for record in records
-    )
-    partial_snapshots = sum(
-        ("research_snapshot" in record) != ("next_research_snapshot" in record) for record in records
-    )
+    paired_snapshots = sum("research_snapshot" in record and "next_research_snapshot" in record for record in records)
+    partial_snapshots = sum(("research_snapshot" in record) != ("next_research_snapshot" in record) for record in records)
     reward_breakdowns = [record["reward_breakdown"] for record in records if isinstance(record.get("reward_breakdown"), dict)]
     reward_component_totals = {
         component: sum(

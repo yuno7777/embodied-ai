@@ -5,7 +5,7 @@ from typing import Any
 
 from .schemas import ActionRequest
 
-_BASIC_ACTIONS = (
+BASIC_ACTIONS = (
     ActionRequest(type="move", direction="north"),
     ActionRequest(type="move", direction="south"),
     ActionRequest(type="move", direction="east"),
@@ -22,7 +22,7 @@ def public_action_candidates(observation: dict[str, Any]) -> list[ActionRequest]
     validation because an observed entity may change before an action arrives.
     """
     allowed = set(observation.get("allowed_action_types", []))
-    candidates = [action for action in _BASIC_ACTIONS if action.type in allowed]
+    candidates = [action for action in BASIC_ACTIONS if action.type in allowed]
     entities = sorted(
         (
             (entity, cell.get("relative_position", {}))

@@ -80,7 +80,7 @@ class ReplayBuffer:
         if not np.isfinite(reward):
             raise ValueError("reward must be finite")
         if next_action_mask is None:
-            mask = np.ones(self.num_actions, dtype=np.float32)
+            mask: float | np.ndarray = 1.0
         else:
             mask = np.asarray(next_action_mask, dtype=np.float32)
             if mask.shape != (self.num_actions,):
@@ -99,19 +99,19 @@ class ReplayBuffer:
         self._size = min(self._size + 1, self.capacity)
 
     def sample(self, batch_size: int, rng: np.random.Generator) -> TransitionBatch:
-        """Sample a mini-batch uniformly without replacement (or with replacement if batch_size > size? No, require size >= batch_size)."""
+        """Sample without replacement. NumPy integer indexing already makes independent copies."""
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         if self._size < batch_size:
             raise ValueError(f"cannot sample batch_size={batch_size} from buffer with size={self._size}")
         indices = rng.choice(self._size, size=batch_size, replace=False)
         return TransitionBatch(
-            observations=self._observations[indices].copy(),
-            actions=self._actions[indices].copy(),
-            rewards=self._rewards[indices].copy(),
-            next_observations=self._next_observations[indices].copy(),
-            terminated=self._terminated[indices].copy(),
-            next_action_masks=self._next_action_masks[indices].copy(),
+            observations=self._observations[indices],
+            actions=self._actions[indices],
+            rewards=self._rewards[indices],
+            next_observations=self._next_observations[indices],
+            terminated=self._terminated[indices],
+            next_action_masks=self._next_action_masks[indices],
         )
 
     def memory_bytes(self) -> int:
@@ -219,12 +219,12 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         max_w = float(np.max(raw_weights))
         weights = (raw_weights / max_w if max_w > 0.0 else np.ones_like(raw_weights)).astype(np.float32)
         return PrioritizedTransitionBatch(
-            observations=self._observations[indices].copy(),
-            actions=self._actions[indices].copy(),
-            rewards=self._rewards[indices].copy(),
-            next_observations=self._next_observations[indices].copy(),
-            terminated=self._terminated[indices].copy(),
-            next_action_masks=self._next_action_masks[indices].copy(),
+            observations=self._observations[indices],
+            actions=self._actions[indices],
+            rewards=self._rewards[indices],
+            next_observations=self._next_observations[indices],
+            terminated=self._terminated[indices],
+            next_action_masks=self._next_action_masks[indices],
             indices=indices.astype(np.int64, copy=False),
             weights=weights,
         )

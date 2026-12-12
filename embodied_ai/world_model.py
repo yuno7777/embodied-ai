@@ -1,4 +1,5 @@
 """Learned linear latent world model and bounded-depth MPC lookahead planner."""
+
 from __future__ import annotations
 
 import time
@@ -35,10 +36,15 @@ class LinearWorldModel:
         if x.ndim == 1:
             x = x[None, :]
         a = np.asarray(actions, dtype=np.int64).reshape(-1)
-        one_hot = np.zeros((x.shape[0], self.num_actions), dtype=np.float32)
-        one_hot[np.arange(x.shape[0]), a] = 1.0
-        bias = np.ones((x.shape[0], 1), dtype=np.float32)
-        return np.concatenate([x, one_hot, bias], axis=1)
+        if x.ndim != 2 or x.shape[1] != self.obs_dim or a.size != x.shape[0]:
+            raise ValueError("expected one action per observation and matching feature dimensions")
+        if np.any((a < 0) | (a >= self.num_actions)):
+            raise ValueError("action outside model action space")
+        design = np.zeros((x.shape[0], self.obs_dim + self.num_actions + 1), dtype=np.float32)
+        design[:, : self.obs_dim] = x
+        design[np.arange(x.shape[0]), self.obs_dim + a] = 1.0
+        design[:, -1] = 1.0
+        return design
 
     def fit(
         self,
@@ -53,14 +59,23 @@ class LinearWorldModel:
         delta_target = np.asarray(next_observations, dtype=np.float64) - obs_t
         rew_target = np.asarray(rewards, dtype=np.float64).reshape(-1)
 
-        gram = design.T @ design + self.l2_reg * np.eye(design.shape[1], dtype=np.float64)
-        self.w_obs = np.linalg.solve(gram, design.T @ delta_target).astype(np.float32)
-        self.w_rew = np.linalg.solve(gram, design.T @ rew_target).astype(np.float32)
+        # Ridge has equivalent primal and dual forms. Factor only the smaller
+        # system and solve for every observation feature and reward together.
+        targets = np.column_stack((delta_target, rew_target))
+        dual = design.shape[0] < design.shape[1]
+        gram = design @ design.T if dual else design.T @ design
+        gram.flat[:: gram.shape[0] + 1] += self.l2_reg
+        if dual:
+            coefficients = design.T @ np.linalg.solve(gram, targets)
+        else:
+            coefficients = np.linalg.solve(gram, design.T @ targets)
+        self.w_obs = coefficients[:, :-1].astype(np.float32)
+        self.w_rew = coefficients[:, -1].astype(np.float32)
         self.fitted = True
 
         pred_next, pred_rew = self.predict(observations, actions)
         obs_mse = float(np.mean((pred_next - np.asarray(next_observations, dtype=np.float32)) ** 2))
-        rew_mse = float(np.mean((pred_rew - np.asarray(rewards, dtype=np.float32)) ** 2))
+        rew_mse = float(np.mean((pred_rew - rew_target.astype(np.float32)) ** 2))
         return {"obs_mse": obs_mse, "reward_mse": rew_mse, "samples": float(design.shape[0])}
 
     def predict(self, observations: np.ndarray, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -69,9 +84,10 @@ class LinearWorldModel:
         if x.ndim == 1:
             x = x[None, :]
         design = self._design_matrix(x, actions)
-        pred_next = np.clip(x + design @ self.w_obs, 0.0, 1.0).astype(np.float32)
-        pred_rew = (design @ self.w_rew).astype(np.float32)
-        return pred_next, pred_rew
+        pred_next = design @ self.w_obs
+        pred_next += x
+        np.clip(pred_next, 0.0, 1.0, out=pred_next)
+        return pred_next, design @ self.w_rew
 
 
 class EnsembleWorldModel:
@@ -118,9 +134,7 @@ class EnsembleWorldModel:
             "mean_reward_mse": float(np.mean(rew_mses)),
         }
 
-    def predict_with_uncertainty(
-        self, observations: np.ndarray, actions: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def predict_with_uncertainty(self, observations: np.ndarray, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return (mean_next_obs, mean_reward, std_reward) across ensemble members."""
         next_preds: list[np.ndarray] = []
         rew_preds: list[np.ndarray] = []
@@ -191,30 +205,28 @@ class MPCWorldModelPlanner:
         if valid_actions.size == 0:
             valid_actions = np.array([5], dtype=np.int64)
 
-        best_action = int(valid_actions[0])
-        best_value = -np.inf
-        expanded_nodes = 0
-
-        for first_action in valid_actions:
-            states = np.repeat(encoded[None, :], self.num_rollouts, axis=0)
-            first_vec = np.full(self.num_rollouts, int(first_action), dtype=np.int64)
-            states, rewards = self._step_model(states, first_vec)
-            total_returns = rewards.astype(np.float64)
-            expanded_nodes += self.num_rollouts
-
+        # Every rollout for one first action has the same deterministic prefix.
+        # Draw in action-major order to preserve the seeded rollout sequence.
+        count = len(valid_actions)
+        starts = np.broadcast_to(encoded, (count, encoded.size))
+        states, rewards = self._step_model(starts, valid_actions)
+        values = rewards.astype(np.float64)
+        if self.horizon > 1:
+            future = self.rng.choice(valid_actions, size=(count, self.horizon - 1, self.num_rollouts))
+            states = np.repeat(states, self.num_rollouts, axis=0)
+            returns = np.repeat(values, self.num_rollouts)
             gamma = self.discount
-            for _ in range(1, self.horizon):
-                rand_acts = self.rng.choice(valid_actions, size=self.num_rollouts)
-                states, step_rewards = self._step_model(states, rand_acts)
-                total_returns += gamma * step_rewards
+            for t in range(self.horizon - 1):
+                states, rewards = self._step_model(states, future[:, t, :].reshape(-1))
+                returns += gamma * rewards
                 gamma *= self.discount
-                expanded_nodes += self.num_rollouts
+            values = returns.reshape(count, self.num_rollouts).mean(axis=1)
 
-            mean_ret = float(np.mean(total_returns))
-            if mean_ret > best_value:
-                best_value = mean_ret
-                best_action = int(first_action)
-
+        best = int(values.argmax())
+        best_action = int(valid_actions[best])
+        best_value = float(values[best])
+        # Report logical nodes, including the shared prefix, as in earlier runs.
+        expanded_nodes = count * self.num_rollouts * self.horizon
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         action_req = resolve_discrete_action(observation, best_action)
         return AgentDecision(

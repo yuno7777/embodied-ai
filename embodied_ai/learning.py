@@ -224,7 +224,10 @@ class TabularQPolicy:
 
     @classmethod
     def load(cls, path: Path, seed: int = 0) -> TabularQPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")), seed)
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any], seed: int = 0) -> TabularQPolicy:
         if payload.get("version") != 1 or not isinstance(payload.get("q_values"), dict):
             raise ValueError("unsupported tabular Q checkpoint")
         policy = cls(TabularQConfig(**payload["config"]), seed)
@@ -575,7 +578,10 @@ class MLPQPolicy:
 
     @classmethod
     def load(cls, path: Path) -> MLPQPolicy:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_checkpoint(json.loads(path.read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_checkpoint(cls, payload: dict[str, Any]) -> MLPQPolicy:
         if payload.get("version") != 1 or payload.get("algorithm") != cls.name:
             raise ValueError("unsupported MLP Q checkpoint")
         policy = cls(MLPQConfig(**payload["config"]))
