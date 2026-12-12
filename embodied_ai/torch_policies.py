@@ -160,6 +160,8 @@ def train_cnn_gru_ppo(
     max_steps: int = 64,
     discount: float = 0.95,
     clip_eps: float = 0.2,
+    update_epochs: int = 1,
+    on_episode: Any = None,
 ) -> dict[str, float]:
     """Full PyTorch truncated-BPTT PPO trainer with AMP (bf16/fp16) & VRAM telemetry.
 
@@ -172,6 +174,8 @@ def train_cnn_gru_ppo(
     except ImportError as error:
         raise RuntimeError('PyTorch is required for train_cnn_gru_ppo; install via `pip install -e ".[ml]"`') from error
 
+    if update_epochs < 1:
+        raise ValueError("update_epochs must be positive")
     model = bundle.model
     optimizer = bundle.optimizer
     scaler = bundle.scaler
@@ -194,7 +198,7 @@ def train_cnn_gru_ppo(
                     dist = torch.distributions.Categorical(logits=logits[0, 0])
                     act = dist.sample()
                     logp = dist.log_prob(act)
-                next_obs, rew, term, trunc, _ = env.step({"action": int(act.item())})
+                next_obs, rew, term, trunc, step_info = env.step({"action": int(act.item())})
                 grids.append(obs_dict["grid"])
                 scalars_l.append(obs_dict["scalars"])
                 masks_l.append(obs_dict["action_mask"])
@@ -223,22 +227,27 @@ def train_cnn_gru_ppo(
             ret_t = torch.as_tensor(returns, dtype=torch.float32, device=device)
             adv_t = ret_t - torch.as_tensor(vals_l, dtype=torch.float32, device=device)
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=bundle.amp_dtype, enabled=bundle.use_amp):
-                logits_seq, val_seq, _ = model(g_seq, s_seq, None, m_seq)
-                dist_seq = torch.distributions.Categorical(logits=logits_seq[0])
-                new_lp = dist_seq.log_prob(a_seq)
-                ratio = torch.exp(new_lp - old_lp)
-                surr1 = ratio * adv_t
-                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-                loss = -torch.min(surr1, surr2).mean() + 0.5 * F.mse_loss(val_seq[0], ret_t) - 0.01 * dist_seq.entropy().mean()
+            for _ in range(update_epochs):
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=bundle.amp_dtype, enabled=bundle.use_amp):
+                    logits_seq, val_seq, _ = model(g_seq, s_seq, None, m_seq)
+                    dist_seq = torch.distributions.Categorical(logits=logits_seq[0])
+                    new_lp = dist_seq.log_prob(a_seq)
+                    ratio = torch.exp(new_lp - old_lp)
+                    surr1 = ratio * adv_t
+                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                    loss = -torch.min(surr1, surr2).mean() + 0.5 * F.mse_loss(val_seq[0], ret_t) - 0.01 * dist_seq.entropy().mean()
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), bundle.config.max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-            losses.append(float(loss.item()))
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), bundle.config.max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+                losses.append(float(loss.item()))
+
+            if on_episode is not None:
+                reason = step_info.get("terminal_reason") if term or trunc else "step_limit"
+                on_episode(total_steps, losses[-1], reason)
 
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(device) / (1024 * 1024))

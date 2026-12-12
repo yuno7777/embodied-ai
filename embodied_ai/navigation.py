@@ -1,4 +1,4 @@
-"""Navigation on generated single-key worlds using only public, normal-mode observations."""
+"""Navigation on generated key-chain worlds using only public, normal-mode observations."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from .observation_encoder import ObservationEncoder, discrete_action_mask, resolve_discrete_action
+from .schemas import ActionRequest
 
 Point = tuple[int, int]
 DELTAS = ((0, -1), (0, 1), (1, 0), (-1, 0))
@@ -34,6 +35,10 @@ class NavigationMap:
         self.exit: Point | None = None
         self.carrying = False
         self.exit_open = False
+        self.landmarks: dict[str, Point] = {}
+        self.opened: set[str] = set()
+        self.required = "exit_key"
+        self.door = "exit"
 
     @staticmethod
     def _moved(obs: dict[str, Any]) -> bool:
@@ -51,7 +56,7 @@ class NavigationMap:
         if previous is not None and previous < 4 and self._moved(obs):
             self.pose = neighbors(self.pose)[previous]
         self.visits[self.pose] += 1
-        self.carrying = "exit_key" in obs["agent"]["inventory"]
+        inventory = obs["agent"]["inventory"]
         for cell in obs["visible_cells"]:
             rel = cell["relative_position"]
             pos = self.pose[0] + rel["x"], self.pose[1] + rel["y"]
@@ -59,19 +64,50 @@ class NavigationMap:
             self.hazards.discard(pos)
             blocked = cell["terrain"] == "wall"
             for entity in cell["entities"]:
-                if entity["id"] == "exit_key":
-                    self.key = pos
+                if entity["type"] in ("item", "door"):
+                    self.landmarks[entity["id"]] = pos
                 if entity["type"] == "door":
                     blocked |= entity["state"] != "open"
-                    if entity["id"] == "exit":
-                        self.exit = pos
-                        self.exit_open = not blocked
+                    if entity["state"] == "open":
+                        self.opened.add(entity["id"])
+                    else:
+                        self.opened.discard(entity["id"])
                 if entity["type"] == "hazard" and entity["state"] != "inactive":
                     self.hazards.add(pos)
             if blocked:
                 self.floor.discard(pos)
             else:
                 self.floor.add(pos)
+
+        # The generated public task names the lock sequence. Forget completed
+        # subgoals, retaining already observed positions for subsequent stages.
+        self.required, self.door = "exit_key", "exit"
+        for name in ("service", "vault"):
+            if f"{name} key" in obs.get("goal", "").lower() and f"{name}_door" not in self.opened:
+                self.required, self.door = f"{name}_key", f"{name}_door"
+                break
+        self.carrying = self.required in inventory
+        self.key = self.landmarks.get(self.required)
+        self.exit = self.landmarks.get(self.door)
+        self.exit_open = self.door in self.opened
+
+    def mask(self, obs: dict[str, Any]) -> np.ndarray:
+        mask = discrete_action_mask(obs)
+        # The generic encoder also offers nearby open containers and locked
+        # doors. Only admit interactions that can advance this puzzle.
+        if not self.carrying or self.exit_open or self.exit not in neighbors(self.pose):
+            mask[6] = 0
+        if self.carrying or self.pose != self.key:
+            mask[7] = 0
+        mask[8] = 0  # Keys are used by opening doors, never consumed.
+        return mask
+
+    def action(self, obs: dict[str, Any], slot: int) -> ActionRequest:
+        if slot == 6:
+            return ActionRequest(type="open", target_id=self.door)
+        if slot == 7:
+            return ActionRequest(type="pickup", item_id=self.required)
+        return resolve_discrete_action(obs, slot)
 
     @property
     def goal(self) -> Point | None:
@@ -93,7 +129,7 @@ class NavigationMap:
         scalars = np.empty(SCALARS, dtype=np.float32)
         scalars[:10] = encoded[:10]
         scalars[10:] = (self.goal is not None, np.sign(gx - x), np.sign(gy - y), self.exit_open)
-        return grid, scalars, discrete_action_mask(obs)
+        return grid, scalars, self.mask(obs)
 
     def plan(self, obs: dict[str, Any], scores: np.ndarray | None = None, *, mask: np.ndarray | None = None) -> int:
         """Find a low-risk route to the objective or the nearest unexplored boundary.
@@ -101,13 +137,12 @@ class NavigationMap:
         Optional policy and predicted outcome scores break close route ties.
         """
         if mask is None:
-            mask = discrete_action_mask(obs)
+            mask = self.mask(obs)
         if not self.carrying and self.pose == self.key and mask[7]:
             return 7
         adjacent = neighbors(self.pose)
         if self.carrying and self.exit in adjacent and not self.exit_open and mask[6]:
-            if resolve_discrete_action(obs, 6).target_id == "exit":
-                return 6
+            return 6
         targets = set()
         if self.goal is not None:
             if self.carrying and not self.exit_open:

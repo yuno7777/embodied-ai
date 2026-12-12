@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from .providers import ScriptedProvider
 from .schemas import ActionRequest
 from .torch_policies import CNNGRUPPOConfig, build_cnn_gru_ppo
 from .train_native import Learner, TrainConfig, _masked, _torch
-from .train_navigation import FORMAT
+from .train_navigation import FORMAT, challenge
 
 
 class MaskedRandom:
@@ -89,7 +90,7 @@ class Navigator:
                     scores = logits[0, 0].softmax(-1) + outcome[:, 0].clamp(-1, 1) + mobility
                     slot = self.memory.plan(obs, scores.numpy(), mask=mask)
         self.previous = slot
-        return resolve_discrete_action(obs, slot)
+        return self.memory.action(obs, slot)
 
 
 def fingerprint(path: Path) -> str:
@@ -98,7 +99,7 @@ def fingerprint(path: Path) -> str:
 
 
 def evaluate_navigation(
-    checkpoint: Path, *, native: list[Path] | None = None, partition: str = "validation", count: int = 64
+    checkpoint: Path, *, native: list[Path] | None = None, partition: str = "validation", count: int = 64, level: str = "default"
 ) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000:
         raise ValueError("use 1 to 1000 worlds within one held-out partition")
@@ -118,8 +119,18 @@ def evaluate_navigation(
             raise ValueError("provide at most one checkpoint per native algorithm")
         hashes[mlp.name] = fingerprint(path)
         policies.append(mlp)
-    results = {p.name: evaluate_policy(FastEmbodiedEnv, p, seeds, max_steps=400) for p in policies}
-    return dict(partition=partition, observation_mode="normal", checkpoint_sha256=hashes, training=saved["history"], results=results)
+    factory = partial(FastEmbodiedEnv, generator_config=challenge(level))
+    results = {p.name: evaluate_policy(factory, p, seeds, max_steps=400) for p in policies}
+    return dict(
+        level=level,
+        generator=challenge(level),
+        partition=partition,
+        observation_mode="normal",
+        checkpoint_sha256=hashes,
+        training=saved["history"],
+        finetuning=saved.get("finetuning", []),
+        results=results,
+    )
 
 
 def main() -> None:
@@ -128,6 +139,7 @@ def main() -> None:
     parser.add_argument("--native", action="append", type=Path, help="optional native DQN or PPO checkpoint")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--partition", choices=("validation", "test"), default="validation")
+    parser.add_argument("--level", choices=("default", "service", "vault", "cycling"), default="default")
     parser.add_argument("--count", type=int, default=64)
     args = vars(parser.parse_args())
     path = args.pop("output")
