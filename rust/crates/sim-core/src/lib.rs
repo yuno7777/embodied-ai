@@ -7,6 +7,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod generator;
+pub mod motion;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -778,6 +779,14 @@ impl Environment {
         self.events.push(e.clone());
         e
     }
+    fn blocked(&self, target: Pos) -> bool {
+        !self.scenario.in_bounds(target)
+            || self
+                .at_door(target)
+                .map(|door| !door.open)
+                .unwrap_or_else(|| self.scenario.walls.contains(&target))
+    }
+
     fn at_door(&self, p: Pos) -> Option<&Door> {
         self.scenario.doors.iter().find(|x| x.position == p)
     }
@@ -1386,12 +1395,7 @@ impl Environment {
         match action {
             Action::Move { direction } => {
                 let target = self.agent.position.shifted(direction);
-                let blocked = !self.scenario.in_bounds(target)
-                    || self
-                        .at_door(target)
-                        .map(|door| !door.open)
-                        .unwrap_or_else(|| self.scenario.walls.contains(&target));
-                if blocked {
+                if self.blocked(target) {
                     self.invalid(
                         format!("move:{:?}", direction),
                         "Movement blocked.",
@@ -1922,7 +1926,7 @@ impl Environment {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    fn s() -> Scenario {
+    pub(super) fn s() -> Scenario {
         Scenario {
             id: "t".into(),
             name: "t".into(),

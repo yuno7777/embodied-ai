@@ -56,10 +56,11 @@ def frame(state: dict[str, Any], action: str) -> dict[str, Any]:
         active=state["hazards"][0]["active"],
         result=state["terminal_reason"],
         action=action,
+        **({"motion": state["motion"]} if "motion" in state else {}),
     )
 
 
-def match(seed: int, level: str, mode: str, memory_dir: Path | None = None) -> dict[str, Any]:
+def match(seed: int, level: str, mode: str, memory_dir: Path | None = None, *, physics: bool = False) -> dict[str, Any]:
     from sim_py import PyArena
 
     if mode not in ("team", "race") or not 0 <= seed < 8000:
@@ -67,12 +68,16 @@ def match(seed: int, level: str, mode: str, memory_dir: Path | None = None) -> d
     config = challenge(level)
     if config is None:
         config = dict(generator_version=1, min_width=11, max_width=17, min_height=7, max_height=11, max_attempts=16)
-    game = PyArena(seed, json.dumps(config), mode == "team")
+    args = (seed, json.dumps(config), mode == "team")
+    game = PyArena(*args, physics=True) if physics else PyArena(*args)
+    commands = []
     initial = json.loads(game.snapshot())
     world = initial["states"][0]
     # Keep player, mode and world namespaces separate. No cache in evaluation.
     # The generator prefixes the digest with "fnv1a64:", which is invalid on Windows.
     world_id = initial["hash"].replace(":", "-")
+    if physics:
+        world_id += "-motion-v1"
     paths = [memory_dir / f"{world_id}-{mode}-{i}.json" for i in range(2)] if memory_dir else []
     maps = [recall(p) for p in paths] if paths else [NavigationMap(), NavigationMap()]
     remembered = [len(m.seen) for m in maps]
@@ -95,6 +100,8 @@ def match(seed: int, level: str, mode: str, memory_dir: Path | None = None) -> d
             req = m.action(obs, slot)
             actions.append(req.model_dump(exclude_none=True))
             labels.append(f"{req.type} {req.direction or req.target_id or req.item_id or ''}".replace("_", " ").strip())
+        if physics:
+            commands.append(actions)
         game.step(json.dumps(actions))
         states = json.loads(game.snapshot())["states"]
         frames.append([frame(state, label) for state, label in zip(states, labels, strict=True)])
@@ -130,6 +137,7 @@ def match(seed: int, level: str, mode: str, memory_dir: Path | None = None) -> d
         doors={d["id"]: point(d["position"]) for d in world["doors"]},
         keys={k["id"]: point(k["position"]) for k in world["items"] if k["type"] == "key"},
         hazard=point(world["hazards"][0]["position"]),
+        **(dict(terrain=json.loads(game.terrain()), commands=commands, physics_version=1, config=config) if physics else {}),
     )
 
 
@@ -144,11 +152,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--level", choices=("default", "service", "vault", "cycling"), default="cycling")
     parser.add_argument("--mode", choices=("team", "race", "both"), default="both")
+    parser.add_argument("--physics", action="store_true", help="Enable momentum, terrain, rain and day/night vision")
     parser.add_argument("--memory-dir", type=Path)
     parser.add_argument("--output", type=Path, default=Path("data/exports/arena.html"))
     args = parser.parse_args()
     modes = ("team", "race") if args.mode == "both" else (args.mode,)
-    matches = [match(args.seed, args.level, m, args.memory_dir) for m in modes]
+    matches = [match(args.seed, args.level, m, args.memory_dir, physics=args.physics) for m in modes]
     export(matches, args.output)
     for result in matches:
         print(result["mode"], result["outcome"], result["times"], "recalled cells", result["remembered"])

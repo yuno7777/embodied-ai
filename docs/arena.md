@@ -9,7 +9,25 @@ cd ../../..
 python -m embodied_ai.arena --seed 43 --level cycling --mode both --output data/exports/arena.html
 ```
 
-Open the resulting HTML locally. Choose Cooperate or Race, press Play, drag to orbit and scroll to zoom. Use the slider or arrow keys to inspect individual actions. The viewer projects a 3D scene from recorded Rust states. Playback controls change the view and time only. The underlying motion and action rules remain grid based.
+Open the resulting HTML locally. Choose Cooperate or Race, press Play, drag to orbit and scroll to zoom. Use the slider or arrow keys to inspect individual actions. The viewer projects a 3D scene from recorded Rust states. Playback controls change the view and time only. The default uses one grid action per turn.
+
+## Terrain and motion
+
+Rebuild the extension with `python bootstrap.py --native`, activate the virtual environment and run the following command.
+
+```sh
+embodied arena --physics --seed 43 --level cycling --mode both --output data/exports/terrain.html
+```
+
+Move applies cardinal thrust. Wait coasts, so a waiting agent can still enter a new cell. Interaction commands brake. A turn cancels transverse speed and steers toward the corridor center. The Rust simulation tracks subcell offsets at 1,024 units per cell with a maximum speed of 640 units per tick. The body extends 128 units from its center. It stops flush against walls, closed doors and map boundaries. Open gates override wall tiles. This model supports cardinal travel and independent lanes. It has no diagonal input, vertical dynamics or collisions between agents.
+
+Stone, mud and ice form deterministic two-by-two patches. Mud has high drag and ice has low drag. Rain halves drag for 16 ticks of each 48-tick cycle with a seed-dependent phase. Night reduces vision by one cell, down to a minimum of one, on ticks 40 through 63 of each 64-tick cycle. Both lanes start with identical conditions.
+
+Each command advances the ordinary arena clock exactly once. Crossing into another cell resolves a move. Partial travel and contact resolve a wait. The standard costs, hazard checks, hydration loss and termination rules apply, so long journeys can be fatal. A recorded command and the resulting grid action can differ. The viewer shows the requested command and the recorded physical position.
+
+The PyArena constructor accepts `physics=True`. Public observations add `motion` with local offsets, drive velocity, actual crossing direction, contact, ground type, weather, light and sight range. The map planner advances odometry from confirmed crossings. Absolute positions and the full terrain map remain observer data. Physics runs use a separate memory namespace and include generator configuration, paired commands, terrain and frame data in the HTML. Replaying commands requires the same engine and generator version. Existing training environments, HTTP runs and ordinary arena calls retain their grid rules.
+
+Across seeds 0 through 63 on default, service, vault and cycling layouts, both agents escaped in 256 of 256 team matches and 252 of 256 races. One agent died in each remaining default-layout race (seeds 1, 15, 19 and 43). These results describe the built-in planners with cold memory.
 
 ## Match rules
 

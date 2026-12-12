@@ -21,7 +21,7 @@ strong{color:var(--c)}article div+div{margin-top:8px}footer{margin:18px 0}input{
 <header><div><small>Embodied Worlds / Match replay</small><h1>Navigation arena</h1></div><nav id="modes" aria-label="Match mode"></nav></header>
 <div class="players" id="players"></div>
 <section>
-<div class="line top"><small id="meta"></small><button id="reset">Reset view</button></div>
+<div class="line top"><small id="meta"></small><small id="conditions"></small><button id="reset">Reset view</button></div>
 <canvas aria-label="Rotatable 3D replay of two agents navigating a maze"></canvas>
 <div class="line bottom"><b id="status" aria-live="polite"></b><small class="hint">Drag to orbit · Scroll to zoom</small></div>
 </section>
@@ -43,6 +43,7 @@ function select(index){
  $('meta').textContent=match.level+' / Seed '+match.seed+' / '+match.width+' × '+match.height;
  $('description').textContent=(match.mode==='team'?'Both agents must escape. They share discoveries, keys and unlocked gates.':'First escape wins. Each agent runs on its own copy of the same layout. Split gates show each agent’s progress.')+
  ' Gold diamonds mark keys. Red tiles mark active hazards. Space toggles playback and arrow keys step through the match.';
+ if(match.terrain)$('description').textContent+=' Blue ice preserves momentum. Brown mud slows travel. Rain reduces drag. Night shortens vision.';
  $('scrub').max=match.frames.length-1;seek(0);
 }
 runs.forEach((r,i)=>{const b=document.createElement('button');b.textContent=r.mode==='team'?'Cooperate':'Race';b.onclick=()=>select(i);$('modes').append(b)});
@@ -50,6 +51,9 @@ function seek(t){
  turn=Math.min(match.frames.length-1,Math.max(0,t));start=performance.now();
  if(turn===match.frames.length-1)playing=false;
  $('play').textContent=playing?'Pause':'Play';$('step').textContent='STEP '+turn+' / '+(match.frames.length-1);$('scrub').value=turn;
+ const live=currentLane(match.frames[turn]);
+ const weather=live.motion;
+ $('conditions').textContent=weather?[weather.night?'Night':'Day',weather.rain?'Rain':'Clear','Sight '+weather.vision].join(' / '):'';
  $('players').replaceChildren();
  match.frames[turn].forEach((f,i)=>{
   const article=document.createElement('article');article.style.setProperty('--c',colors[i]);
@@ -57,10 +61,22 @@ function seek(t){
   article.querySelector('strong').textContent='● '+names[i];
   article.querySelector('b').textContent=f.result||f.action;
   const fields=article.querySelectorAll('small');fields[0].textContent='HP '+f.health+'  /  Energy '+f.energy;fields[1].textContent=f.keys.length+' keys';
+  if(f.motion){
+   const m=f.motion, line=document.createElement('div'), detail=document.createElement('small');
+   line.className='line';
+   detail.textContent=m.surface+' / '+(Math.hypot(...m.velocity)/match.terrain.unit).toFixed(2)+' cells per tick'+(m.contact?' / contact':'');
+   line.append(detail);article.append(line);
+  }
   $('players').append(article);
  });
  $('status').textContent=turn===match.frames.length-1?match.outcome:playing?'Playing':'Paused';
  draw(0)
+}
+function currentLane(row){
+ return row.find(f=>!f.result)||row[match.frames[Math.max(0,turn-1)].findIndex(f=>!f.result)]||row[0];
+}
+function position(f){
+ return f.motion?f.pos.map((v,k)=>v+f.motion.offset[k]/match.terrain.unit):f.pos;
 }
 function draw(fraction){
  const w=canvas.clientWidth,h=canvas.clientHeight,d=Math.min(2,devicePixelRatio);
@@ -87,9 +103,14 @@ function draw(fraction){
     poly(top,color,edge)
   }])
  }
- for(let y=0;y<Y;y++)for(let x=0;x<X;x++)poly([[x-.5,y-.5,0],[x+.5,y-.5,0],[x+.5,y+.5,0],[x-.5,y+.5,0]],(x+y)%2?'#253648':'#26394c','#35485a');
+ const sky=currentLane(row).motion;
+ const palette={ice:['#4685a3','#44819c'],mud:['#78583d','#72533a'],stone:['#26394c','#253648']};
+ for(let y=0;y<Y;y++)for(let x=0;x<X;x++){
+  const tile=match.terrain?.tiles[y][x]||'stone';
+  poly([[x-.5,y-.5,0],[x+.5,y-.5,0],[x+.5,y+.5,0],[x-.5,y+.5,0]],palette[tile][(x+y)%2],'#35485a');
+ }
  row.forEach((f,i)=>{
-  ctx.beginPath();for(let j=0;j<=turn;j++){const [x,y]=frames[j][i].pos;ctx.lineTo(...project(x+(i-.5)*.22,y,.02))}
+  ctx.beginPath();for(let j=0;j<=turn;j++){const [x,y]=position(frames[j][i]);ctx.lineTo(...project(x+(i-.5)*.22,y,.02))}
   ctx.globalAlpha=.55;ctx.lineWidth=Math.max(2,scale*.065);ctx.strokeStyle=colors[i];ctx.stroke();ctx.globalAlpha=1
  });
  const gates=new Set(Object.values(match.doors).map(String));
@@ -110,16 +131,28 @@ function draw(fraction){
   }])
  }
  row.forEach((f,i)=>{
-  let x=f.pos[0]+(after[i].pos[0]-f.pos[0])*fraction+(i-.5)*.41;
-  let y=f.pos[1]+(after[i].pos[1]-f.pos[1])*fraction;
+  const a=position(f),b=position(after[i]);
+  const x=a[0]+(b[0]-a[0])*fraction+(i-.5)*.41;
+  const y=a[1]+(b[1]-a[1])*fraction;
   const color=colors[i],side=i?'#237aba':'#bc681a';
   box(x,y,.06,.33,.38,.46,color,side,color);box(x,y,.57,.41,.43,.36,color,side,color);
   box(x,y,.94,.26,.24,.035,'#effbff',side,color)
  });
  objects.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);objects.forEach(o=>o[2]())
+ if(sky?.night){
+  ctx.fillStyle='rgba(8,12,51,.32)';ctx.fillRect(0,0,w,h);
+ }
+ if(sky?.rain){
+  ctx.beginPath();
+  for(let i=0;i<100;i++){
+   const x=(i*179.13)%w,y=(i*83.73+(turn+fraction)*120)%h;
+   ctx.moveTo(x,y);ctx.lineTo(x-2,y+8);
+  }
+  ctx.strokeStyle='rgba(171,208,255,.38)';ctx.lineWidth=1;ctx.stroke();
+ }
 }
 function animate(now){
- if(playing){let f=(now-start)*Number($('speed').value)/440;if(f>=1)seek(turn+1);else draw(f*f*(3-2*f))}
+ if(playing){let f=(now-start)*Number($('speed').value)/440;if(f>=1)seek(turn+1);else draw(match.terrain?f:f*f*(3-2*f))}
  requestAnimationFrame(animate)
 }
 $('play').onclick=()=>{playing=!playing;seek(turn===match.frames.length-1?0:turn)};
