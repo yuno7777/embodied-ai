@@ -2,6 +2,7 @@ param(
     [ValidateRange(1024, 65535)][int]$RustPort = 8080,
     [ValidateRange(1024, 65535)][int]$AgentPort = 8090,
     [ValidateSet(3000)][int]$ObserverPort = 3000,
+    [switch]$DebugBuild,
     [switch]$NoBrowser
 )
 
@@ -21,7 +22,9 @@ New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 . (Join-Path $PSScriptRoot 'use-rust-env.ps1')
 Push-Location (Join-Path $workspace 'rust')
 try {
-    cargo build -p sim-server
+    $buildProfile = if ($DebugBuild) { 'debug' } else { 'release' }
+    if ($DebugBuild) { cargo build --locked -p sim-server }
+    else { cargo build --locked -p sim-server --release }
     if ($LASTEXITCODE -ne 0) { throw 'Rust server build failed.' }
 } finally { Pop-Location }
 $env:SIM_SERVER_PORT = $RustPort
@@ -42,7 +45,7 @@ function Start-LocalProcess([string]$Name, [string]$FilePath, [string[]]$Argumen
 }
 
 $processes = @(
-    Start-LocalProcess 'rust' (Join-Path $workspace 'rust\target\debug\sim-server.exe') @() (Join-Path $workspace 'rust')
+    Start-LocalProcess 'rust' (Join-Path $workspace "rust\target\$buildProfile\sim-server.exe") @() (Join-Path $workspace 'rust')
     Start-LocalProcess 'agent' 'python' @('-m', 'embodied_ai.agent_service', '--server-url', $env:SIM_SERVER_URL, '--port', "$AgentPort") $workspace
     Start-LocalProcess 'observer' 'node' @('node_modules/next/dist/bin/next', 'dev', '--port', "$ObserverPort") (Join-Path $workspace 'frontend\observer')
 )

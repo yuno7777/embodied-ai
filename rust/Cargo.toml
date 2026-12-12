@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/sim-core", "crates/sim-server"]
+exclude = ["crates/sim-py"]
 resolver = "2"
 
 [workspace.package]

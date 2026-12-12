@@ -1,12 +1,17 @@
-.PHONY: setup dev dev-rust test test-rust test-python test-frontend benchmark-local format lint lint-python typecheck
+.PHONY: setup dev dev-rust run-release benchmark-runtime test test-rust test-python test-frontend benchmark-local format lint lint-python typecheck
 
 SIM_SERVER_URL ?= http://127.0.0.1:8080
 
 setup:
 	python -m pip install -e ".[dev]"
 
-dev:
-	cd rust && cargo run -p sim-server
+dev: dev-rust
+
+run-release:
+	cd rust && cargo run --locked --release -p sim-server
+
+benchmark-runtime:
+	python -m scripts.benchmark_runtime --server-url $(SIM_SERVER_URL)
 
 dev-rust:
 	cd rust && cargo run -p sim-server
