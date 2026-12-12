@@ -83,6 +83,34 @@ Docker is intentionally not required for the current local setup.
 
 ## Setup
 
+From the checkout, use Python 3.12 and a Rust toolchain with Cargo for native rollouts.
+
+```sh
+python bootstrap.py --native
+```
+
+Activate with `source .venv/bin/activate` in Bash or `.\.venv\Scripts\Activate.ps1` in PowerShell.
+The installer reuses the environment. Omit `--native` for Python-only tools, add `--dev` for tests,
+or add `--ml` to install PyTorch for neural training. For a specific CUDA build, install the
+appropriate PyTorch wheel in the environment and verify with `embodied doctor --require cuda`.
+
+```sh
+embodied doctor --json --require native
+embodied throughput --envs 1 32 128 --ticks 128 --repeats 5
+embodied arena --help
+embodied train --help
+embodied train-navigation --help
+embodied evaluate --help
+embodied finetune --help
+```
+
+The throughput benchmark measures wait actions after five warmup ticks, including observation
+encoding and action masks. Use `--native-only` to skip the JSON comparison. Compare the same
+environment counts, CPU thread settings and release builds. The speedup column compares transports
+within the current build. Training and rendering require separate measurements.
+
+### Manual development setup and optional observer
+
 ```powershell
 python -m pip install -e ".[dev]"
 npm install --prefix frontend/observer
