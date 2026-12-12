@@ -2,6 +2,7 @@
 //!
 //! Build locally with:
 //! `cd rust/crates/sim-py && maturin develop --release`
+mod arena;
 mod encoded;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -362,6 +363,7 @@ impl PyVecEnv {
 
 #[pymodule]
 fn sim_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<arena::PyArena>()?;
     m.add_class::<PyEmbodiedEnv>()?;
     m.add_class::<PyVecEnv>()?;
     m.add_class::<encoded::PyEncodedVecEnv>()?;

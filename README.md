@@ -92,6 +92,8 @@ Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini.
 
 ## Fast local runs
 
+[Run a two-agent match and open a 3D replay](docs/arena.md), or enable automatic curriculum progression and loop recovery.
+
 For generated single-key worlds, see [recurrent navigation and planner benchmarks](docs/navigation.md) for training, checkpoint recovery and evaluation against six other policies.
 
 After installing the Python package, start an optimized server from the repository root in Bash or PowerShell. The first build compiles the Rust dependencies.

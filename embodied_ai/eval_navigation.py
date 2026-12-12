@@ -54,7 +54,7 @@ class Navigator:
     """Isolate learned, map-only, and combined decisions on the same sensors."""
 
     def __init__(self, name: str, model: Any = None):
-        if name not in ("map", "recurrent", "hybrid") or (name != "map" and model is None):
+        if name not in ("map", "recurrent", "hybrid", "recovery") or (name != "map" and model is None):
             raise ValueError("expected map or a trained recurrent/hybrid policy")
         self.name = name
         self.model = model
@@ -65,9 +65,15 @@ class Navigator:
         self.memory = NavigationMap()
         self.previous: int | None = None
         self.hidden: Any = None
+        self.positions: list[tuple[int, int]] = []
+        self.rescue_steps = 0
+        self.interventions = 0
+        self.stalled = 0
 
     def act(self, obs: dict[str, Any]) -> ActionRequest:
+        known = len(self.memory.seen)
         self.memory.observe(obs, self.previous)
+        self.stalled = self.stalled + 1 if len(self.memory.seen) == known and self.previous not in (6, 7) else 0
         if self.name == "map":
             slot = self.memory.plan(obs)
         else:
@@ -80,8 +86,22 @@ class Navigator:
                     self.hidden,
                     torch.from_numpy(mask)[None, None],
                 )
-                if self.name == "recurrent":
+                if self.name in ("recurrent", "recovery"):
                     slot = int(logits.argmax().item())
+                    if self.name == "recovery":
+                        self.positions = [*self.positions[-5:], self.memory.pose]
+                        if (
+                            not self.rescue_steps
+                            and slot not in (6, 7)
+                            and (self.stalled >= 12 or (len(self.positions) == 6 and len(set(self.positions)) <= 2))
+                        ):
+                            self.stalled = 0
+                            self.rescue_steps = 8
+                            self.positions.clear()
+                            self.interventions += 1
+                        if self.rescue_steps:
+                            slot = self.memory.plan(obs, mask=mask)
+                            self.rescue_steps -= 1
                 else:
                     # Prefer routes with higher predicted reward and room to maneuver.
                     # Keep this correction bounded so it cannot override an interaction.
@@ -111,7 +131,14 @@ def evaluate_navigation(
         raise ValueError("expected a navigation checkpoint")
     model = build_cnn_gru_ppo(CNNGRUPPOConfig(**{**saved["config"], "device": "cpu"})).model.eval()
     model.load_state_dict(saved["model"])
-    policies: list[Any] = [MaskedRandom(), ScriptedProvider(), Navigator("map"), Navigator("recurrent", model), Navigator("hybrid", model)]
+    policies: list[Any] = [
+        MaskedRandom(),
+        ScriptedProvider(),
+        Navigator("map"),
+        Navigator("recurrent", model),
+        Navigator("hybrid", model),
+        Navigator("recovery", model),
+    ]
     hashes = {"navigation": fingerprint(checkpoint)}
     for path in native or []:
         mlp = FrozenMLP(torch.load(path, weights_only=True, map_location="cpu"))

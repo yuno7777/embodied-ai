@@ -61,3 +61,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["embodied_ai"]
+
+[tool.setuptools.package-data]
+embodied_ai = ["arena.html"]

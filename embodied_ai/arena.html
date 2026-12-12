@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embodied Worlds · Arena</title>
+<style>
+*{box-sizing:border-box}body{background:#0b1119;color:#ecf2f8;margin:0;font:15px system-ui,sans-serif}
+main{max-width:1260px;margin:auto;padding:3vh 4vw}header,footer,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.line{justify-content:space-between}h1{font-size:clamp(24px,3vw,38px);letter-spacing:-.04em;margin:5px 0 12px}
+small,output{font:12px ui-monospace,monospace;letter-spacing:.06em;color:#98aec5}small{text-transform:uppercase}
+button,select{color:inherit;background:#192736;border:1px solid #304558;border-radius:8px;font:inherit;padding:9px 15px;cursor:pointer}
+button:hover,select:hover{background:#294056}button[aria-pressed=true],#play{background:#abf1d7;border-color:#abf1d7;color:#0b2328}
+section{border:1px solid #28394a;border-radius:18px;background:radial-gradient(ellipse at center,#192c3f,#101a26 80%);position:relative;margin:14px 0;overflow:hidden}
+canvas{width:100%;height:clamp(320px,57vh,680px);display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.top,.bottom{position:absolute;left:16px;right:16px;pointer-events:none}.top{top:14px}.bottom{bottom:14px}
+#reset{pointer-events:auto;font-size:12px;padding:6px 10px}.players{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+article{background:#121e2b;border:1px solid #283a4c;border-left:4px solid var(--c);padding:12px 18px;border-radius:10px}
+strong{color:var(--c)}article div+div{margin-top:8px}footer{margin:18px 0}input{flex:1;min-width:110px;accent-color:#a6ebd2}
+#prev,#next{font:bold 20px/1 system-ui}#play{min-width:86px}#status{color:#b5f5e1}p{color:#98aec5;line-height:1.6;font-size:13px}b{font-weight:550}
+@media(max-width:650px){article{padding:10px;font-size:13px}small,output{font-size:10px}main{padding:18px 12px}footer{gap:6px}button,select{padding:8px}.hint{display:none}input{order:5;flex-basis:100%}}
+</style>
+<main>
+<header><div><small>Embodied Worlds / Match replay</small><h1>Navigation arena</h1></div><nav id="modes" aria-label="Match mode"></nav></header>
+<div class="players" id="players"></div>
+<section>
+<div class="line top"><small id="meta"></small><button id="reset">Reset view</button></div>
+<canvas aria-label="Rotatable 3D replay of two agents navigating a maze"></canvas>
+<div class="line bottom"><b id="status" aria-live="polite"></b><small class="hint">Drag to orbit · Scroll to zoom</small></div>
+</section>
+<footer><button id="play">Play</button><button id="prev" aria-label="Previous step">‹</button><button id="next" aria-label="Next step">›</button>
+<input id="scrub" type="range" min="0" value="0" aria-label="Simulation step"><output id="step"></output>
+<select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">½×</option></select>
+</footer><p id="description"></p>
+</main>
+<script>
+"use strict";
+const runs=__MATCHES__, $=id=>document.getElementById(id), canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d'),
+ colors=['#ffb453','#57caff'], names=['Amber','Azure'];
+let match,turn=0,playing=false,start=0,angle,pitch,zoom,drag;
+function reset(){angle=-.48;pitch=.88;zoom=1}
+reset();
+function select(index){
+ match=runs[index];playing=false;
+ [...$('modes').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));
+ $('meta').textContent=match.level+' / Seed '+match.seed+' / '+match.width+' × '+match.height;
+ $('description').textContent=(match.mode==='team'?'Both agents must escape. They share discoveries, keys and unlocked gates.':'First escape wins. Each agent runs on its own copy of the same layout. Split gates show each agent’s progress.')+
+ ' Gold diamonds mark keys. Red tiles mark active hazards. Space toggles playback and arrow keys step through the match.';
+ $('scrub').max=match.frames.length-1;seek(0);
+}
+runs.forEach((r,i)=>{const b=document.createElement('button');b.textContent=r.mode==='team'?'Cooperate':'Race';b.onclick=()=>select(i);$('modes').append(b)});
+function seek(t){
+ turn=Math.min(match.frames.length-1,Math.max(0,t));start=performance.now();
+ if(turn===match.frames.length-1)playing=false;
+ $('play').textContent=playing?'Pause':'Play';$('step').textContent='STEP '+turn+' / '+(match.frames.length-1);$('scrub').value=turn;
+ $('players').replaceChildren();
+ match.frames[turn].forEach((f,i)=>{
+  const article=document.createElement('article');article.style.setProperty('--c',colors[i]);
+  article.innerHTML='<div class="line"><strong></strong><b></b></div><div class="line"><small></small><small></small></div>';
+  article.querySelector('strong').textContent='● '+names[i];
+  article.querySelector('b').textContent=f.result||f.action;
+  const fields=article.querySelectorAll('small');fields[0].textContent='HP '+f.health+'  /  Energy '+f.energy;fields[1].textContent=f.keys.length+' keys';
+  $('players').append(article);
+ });
+ $('status').textContent=turn===match.frames.length-1?match.outcome:playing?'Playing':'Paused';
+ draw(0)
+}
+function draw(fraction){
+ const w=canvas.clientWidth,h=canvas.clientHeight,d=Math.min(2,devicePixelRatio);
+ if(canvas.width!==Math.round(w*d)||canvas.height!==Math.round(h*d)){canvas.width=Math.round(w*d);canvas.height=Math.round(h*d)}
+ ctx.setTransform(d,0,0,d,0,0);ctx.clearRect(0,0,w,h);
+ const {width:X,height:Y,frames}=match,row=frames[turn],after=frames[turn+1]||row;
+ const c=Math.cos(angle),s=Math.sin(angle),p=Math.sin(pitch),q=Math.cos(pitch);
+ const scale=zoom*Math.min((w-30)/(X*Math.abs(c)+Y*Math.abs(s)+.5),(h-66)/((Y*Math.abs(c)+X*Math.abs(s))*p+1.6*q));
+ const depth=(x,y)=>s*x+c*y;
+ function project(x,y,z){x-=(X-1)/2;y-=(Y-1)/2;return [w/2+scale*(c*x-s*y),h/2+scale*(depth(x,y)*p-z*q+.32*q)]}
+ function poly(points,fill,stroke){
+  ctx.beginPath();points.forEach(v=>ctx.lineTo(...project(...v)));ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=.75;ctx.stroke()}
+ }
+ const objects=[];
+ function box(x,y,z,a,b,height,color,side='#263646',edge='#60758a'){
+  const u=a/2,v=b/2,t=z+height;
+  const base=[[x-u,y-v,z],[x+u,y-v,z],[x+u,y+v,z],[x-u,y+v,z]];
+  const top=base.map(([i,j])=>[i,j,t]);
+  objects.push([depth(x,y),z,()=>{
+    for(let k=0;k<4;k++){let l=(k+1)%4;
+     if([-c,s,c,-s][k]>0)poly([base[k],base[l],top[l],top[k]],side,edge)
+    }
+    poly(top,color,edge)
+  }])
+ }
+ for(let y=0;y<Y;y++)for(let x=0;x<X;x++)poly([[x-.5,y-.5,0],[x+.5,y-.5,0],[x+.5,y+.5,0],[x-.5,y+.5,0]],(x+y)%2?'#253648':'#26394c','#35485a');
+ row.forEach((f,i)=>{
+  ctx.beginPath();for(let j=0;j<=turn;j++){const [x,y]=frames[j][i].pos;ctx.lineTo(...project(x+(i-.5)*.22,y,.02))}
+  ctx.globalAlpha=.55;ctx.lineWidth=Math.max(2,scale*.065);ctx.strokeStyle=colors[i];ctx.stroke();ctx.globalAlpha=1
+ });
+ const gates=new Set(Object.values(match.doors).map(String));
+ for(const [x,y] of match.walls)if(!gates.has(String([x,y])))box(x,y,0,.96,.96,.52,'#546b81','#2a3c51','#698098');
+ for(const [id,[x,y]] of Object.entries(match.doors)){
+  const exit=id==='exit';
+  for(let i=0;i<2;i++){
+   const open=row[i].opened.includes(id);
+   box(x,y+(i-.5)*.44,0,.27,.42,open?.06:.82,open?'#65e9ad':colors[i],open?'#287556':'#704352','#cce1eb')
+  }
+  if(exit)box(x,y,1,.4,.8,.1,'#abf1d7','#36947e','#caffed')
+ }
+ const [hx,hy]=match.hazard; box(hx,hy,0,.82,.82,.06,row.some(f=>!f.result&&f.active)?'#ff565e':'#65424c','#75303a','#ff9480');
+ for(const [id,[x,y]] of Object.entries(match.keys))if(row.some(f=>!f.keys.includes(id))){
+  objects.push([depth(x,y),.3,()=>{
+   const ring=[[x-.28,y,.52],[x,y-.28,.52],[x+.28,y,.52],[x,y+.28,.52]];
+   for(let i=0;i<4;i++){const face=[ring[i],ring[(i+1)%4]];poly([...face,[x,y,.1]],'#bf7724');poly([...face,[x,y,.96]],i%2?'#ffe794':'#ffbd39','#fff0b7')}
+  }])
+ }
+ row.forEach((f,i)=>{
+  let x=f.pos[0]+(after[i].pos[0]-f.pos[0])*fraction+(i-.5)*.41;
+  let y=f.pos[1]+(after[i].pos[1]-f.pos[1])*fraction;
+  const color=colors[i],side=i?'#237aba':'#bc681a';
+  box(x,y,.06,.33,.38,.46,color,side,color);box(x,y,.57,.41,.43,.36,color,side,color);
+  box(x,y,.94,.26,.24,.035,'#effbff',side,color)
+ });
+ objects.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);objects.forEach(o=>o[2]())
+}
+function animate(now){
+ if(playing){let f=(now-start)*Number($('speed').value)/440;if(f>=1)seek(turn+1);else draw(f*f*(3-2*f))}
+ requestAnimationFrame(animate)
+}
+$('play').onclick=()=>{playing=!playing;seek(turn===match.frames.length-1?0:turn)};
+function jump(t){playing=false;seek(t)}
+$('prev').onclick=()=>jump(turn-1);$('next').onclick=()=>jump(turn+1);$('scrub').oninput=e=>jump(Number(e.target.value));
+$('reset').onclick=()=>{reset();draw(0)};
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,angle,pitch]};
+canvas.onpointermove=e=>{if(!drag)return;angle=drag[2]+(e.clientX-drag[0])*.009;pitch=Math.max(.32,Math.min(1.5,drag[3]+(e.clientY-drag[1])*.007));draw(0)};
+canvas.onlostpointercapture=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.65,Math.min(2.6,zoom*Math.exp(-e.deltaY*.001)));draw(0)};
+window.onresize=()=>draw(0);
+window.onkeydown=e=>{if(['INPUT','SELECT','BUTTON'].includes(e.target.tagName))return;
+ if(e.key===' '){e.preventDefault();$('play').click()}else if(e.key==='ArrowRight')jump(turn+1);else if(e.key==='ArrowLeft')jump(turn-1)};
+select(0);requestAnimationFrame(animate)
+</script></html>

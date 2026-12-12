@@ -209,6 +209,7 @@ def evaluate_policy(
                     "episode_return": episode_return,
                     "terminal_reason": terminal_reason,
                     "success": terminal_reason == "escaped",
+                    "planner_interventions": getattr(policy, "interventions", 0),
                     "invalid_actions": metrics.get("invalid_actions", episode_invalid),
                     "exploration_coverage": metrics.get("exploration_coverage"),
                     "resource_efficiency": metrics.get("resource_efficiency"),
