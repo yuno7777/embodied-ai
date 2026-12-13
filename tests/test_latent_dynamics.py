@@ -82,3 +82,57 @@ def test_comparison_pairs_by_seed_and_bootstraps_whole_blocks():
     pairs[0]["greedy"]["seed"] = 123
     with pytest.raises(ValueError, match="unpaired"):
         ld.summarize(pairs)
+
+
+def test_sequence_loss_stops_terminal_lanes_and_backpropagates():
+    model = ld.build()
+    rows = torch.zeros((4, 2 * ld.STATE + 3))
+    rows[:, ld.STATE + 2] = torch.tensor([1, 0, 0, 1])
+    calls = []
+    model.register_forward_pre_hook(lambda _, args: calls.append(args[0].shape[0]))
+    loss = ld.sequence_loss(model, rows, torch.tensor([0, 1]), 4)
+    assert calls == [2, 1, 1]
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+    with pytest.raises(ValueError, match="terminal"):
+        ld.fit([rows.numpy()], 1, 2, 7, "cpu")
+    _, history = ld.fit([rows[:1].numpy(), rows[1:].numpy()], 3, 4, 7, "cpu", 3)
+    assert len(history) == 3 and np.isfinite(history).all()
+
+
+def test_training_predictions_match_hard_inference_with_gradients():
+    output = torch.randn(8, ld.STATE + 23, requires_grad=True)
+    state = ld.training_state(output)
+    torch.testing.assert_close(state, ld.decode(output.detach())[0])
+    state.sum().backward()
+    assert output.grad[:, ld.CROSS : ld.CROSS + 4].abs().sum() > 0
+    assert output.grad[:, ld.STATE - ld.ACTIONS : ld.STATE].abs().sum() > 0
+
+
+def test_adaptive_search_uses_common_prefix_and_falls_back():
+    current = np.ones(ld.STATE, dtype=np.float32)
+    scores = torch.zeros((1, 1, ld.ACTIONS))
+    scores[..., 5] = 2
+    actor = ld.rp.build()
+    depths = Counter()
+
+    def uncertain(inputs):
+        return torch.zeros(len(inputs), ld.STATE + 23)
+
+    def one_step(inputs):
+        output = uncertain(inputs)
+        if not depths:
+            output[:, ld.STATE] = 12
+            depths["called"] = 1
+        return output
+
+    with torch.inference_mode():
+        assert ld.choose(actor, uncertain, current, scores, Counter(), (0, 0), 4, 0.8, depths) == 5
+        assert depths == {0: 1}
+        depths.clear()
+        assert ld.choose(actor, one_step, current, scores, Counter(), (0, 0), 4, 0.8, depths) in range(4)
+        assert depths[1] == 1
+    with pytest.raises(ValueError, match="confidence"):
+        ld.compare(None, None, min_confidence=float("nan"))
+    with pytest.raises(ValueError, match="horizon"):
+        ld.train(None, None, horizon=9)

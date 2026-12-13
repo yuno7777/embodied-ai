@@ -103,8 +103,11 @@ def objective(output: Any, rows: Any) -> Any:
 
 
 def predict(model: Any, state: Any, actions: Any) -> tuple[Any, Any, Any]:
+    return decode(raw(model, state, actions))
+
+
+def decode(output: Any) -> tuple[Any, Any, Any]:
     torch = _torch()
-    output = raw(model, state, actions)
     nxt = output[:, :STATE].clone()
     nxt[:, :HIDDEN].clamp_(-1, 1)
     direction = crossing_logits(output).argmax(1)
@@ -115,18 +118,70 @@ def predict(model: Any, state: Any, actions: Any) -> tuple[Any, Any, Any]:
     return nxt, (output[:, STATE + 1 : -1].argmax(1) - 10).float(), output[:, -1].sigmoid()
 
 
-def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str) -> tuple[Any, list[float]]:
+def training_state(output: Any) -> Any:
+    """Use hard rollout decisions in the forward pass and soft gradients in training."""
     torch = _torch()
+    prob = crossing_logits(output).softmax(1)
+    hard = torch.nn.functional.one_hot(prob.argmax(1), 5)
+    direction = hard + (prob - prob.detach())
+    mask = output[:, STATE - ACTIONS : STATE].sigmoid()
+    flags = (mask > 0.5).float() + (mask - mask.detach())
+    flags[:, 5] = 1
+    return torch.cat(
+        (
+            output[:, :HIDDEN].clamp(-1, 1),
+            output[:, HIDDEN:CROSS],
+            direction[:, :4],
+            output[:, CROSS + 4 : STATE - ACTIONS],
+            flags,
+        ),
+        dim=1,
+    )
+
+
+def sequence_loss(model: Any, rows: Any, indices: Any, horizon: int) -> Any:
+    """Train on predicted states and real controls, including each terminal target."""
+    sample = rows.index_select(0, indices)
+    state = sample[:, :STATE]
+    total = rows.new_zeros(())
+    count = 0
+    for depth in range(horizon):
+        output = raw(model, state, sample[:, STATE])
+        total = total + objective(output, sample) * len(indices)
+        count += len(indices)
+        if depth + 1 == horizon:
+            break
+        live = sample[:, STATE + 2] == 0
+        indices = indices[live] + 1
+        if not len(indices):
+            break
+        state = training_state(output[live])
+        sample = rows.index_select(0, indices)
+    return total / count
+
+
+def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str, horizon: int = 1) -> tuple[Any, list[float]]:
+    torch = _torch()
+    if not 1 <= horizon <= 8:
+        raise ValueError("use a horizon from 1 to 8")
+    if not data or any(not len(e) or e[-1, STATE + 2] != 1 or e[:-1, STATE + 2].any() for e in data):
+        raise ValueError("each trajectory must end with exactly one terminal row")
     torch.manual_seed(seed)
     model = build().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
     rows = torch.from_numpy(np.concatenate(data))
+    if horizon > 1:
+        rows = rows.to(device)
     history = []
-    for _ in range(epochs):
+    for epoch in range(epochs):
+        depth = min(epoch + 1, horizon)
         total = torch.zeros((), device=device)
         for idx in torch.randperm(len(rows)).split(batch):
-            sample = rows.index_select(0, idx).to(device)
-            loss = objective(raw(model, sample[:, :STATE], sample[:, STATE]), sample)
+            if depth == 1:
+                sample = rows.index_select(0, idx.to(rows.device)).to(device)
+                loss = objective(raw(model, sample[:, :STATE], sample[:, STATE]), sample)
+            else:
+                loss = sequence_loss(model, rows, idx.to(device), depth)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
@@ -188,44 +243,65 @@ def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[
 
 
 def choose(
-    actor: Any, model: Any, current: np.ndarray, scores: Any, visits: Counter[tuple[int, int]], position: tuple[int, int], horizon: int
+    actor: Any,
+    model: Any,
+    current: np.ndarray,
+    scores: Any,
+    visits: Counter[tuple[int, int]],
+    position: tuple[int, int],
+    horizon: int,
+    min_confidence: float = 0.0,
+    depths: Counter[int] | None = None,
 ) -> int:
     """Score legal first moves, following the frozen policy in predicted states."""
     torch = _torch()
     candidates = np.flatnonzero(current[-ACTIONS:][:4])
     if not len(candidates):
+        if depths is not None:
+            depths[0] += 1
         return int(scores.argmax().item())
     slots = torch.from_numpy(candidates.astype(np.int64))
     state = torch.from_numpy(current).expand(len(slots), -1)
     locations = np.tile(position, (len(slots), 1))
     weight = np.ones(len(slots))
     values = scores.flatten()[slots].numpy() * 0.07
-    for _ in range(horizon):
-        state, reward, done = predict(model, state, slots)
+    used = 0
+    for step in range(horizon):
+        output = raw(model, state, slots)
+        # Compare all actions over the same reliable prefix.
+        if min_confidence and crossing_logits(output).softmax(1).amax(1).min().item() < min_confidence:
+            break
+        used += 1
+        state, reward, done = decode(output)
         direction = crossing(state).numpy()
         locations += MOVES[direction]
         for i, (x, y) in enumerate(locations):
             novelty = 1 / (1 + visits[(int(x), int(y))]) if direction[i] != 4 else 0
             values[i] += weight[i] * (novelty + 0.1 * float(reward[i]))
+        if step + 1 == horizon:
+            break
         weight *= 0.9 * (1 - done.numpy())
         slots = _masked(actor["policy"](state[:, :HIDDEN]), state[:, -ACTIONS:]).argmax(1)
-    return int(candidates[values.argmax()])
+    if depths is not None:
+        depths[used] += 1
+    return int(candidates[values.argmax()]) if used else int(scores.argmax().item())
 
 
-def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience: int) -> dict[str, Any]:
+def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience: int, min_confidence: float = 0.0) -> dict[str, Any]:
     """Use odometry from public crossings. Replan only after exploration stalls."""
     torch = _torch()
     batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
     previous = hidden = None
     pos = (0, 0)
     visits: Counter[tuple[int, int]] = Counter({pos: 1})
+    depths: Counter[int] = Counter()
     ticks = reward = stalled = searches = changes = 0
     with torch.inference_mode():
         while True:
             scores, hidden, state = advance(actor, batch, previous, hidden)
             slot = int(scores.argmax().item())
             if model is not None and stalled >= patience and slot not in (6, 7):
-                selected = choose(actor, model, state, scores, visits, pos, horizon)
+                selected = choose(actor, model, state, scores, visits, pos, horizon, min_confidence, depths)
                 changes += int(selected != slot)
                 searches += 1
                 slot = selected
@@ -239,7 +315,15 @@ def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience:
             previous = slot
             reward += int(batch.rewards[0])
             if batch.terminated[0] or batch.truncated[0]:
-                return dict(seed=seed, ticks=ticks, reward=reward, searches=searches, changes=changes, outcome=env.terminal_reasons()[0])
+                return dict(
+                    seed=seed,
+                    ticks=ticks,
+                    reward=reward,
+                    searches=searches,
+                    changes=changes,
+                    depths=dict(depths),
+                    outcome=env.terminal_reasons()[0],
+                )
 
 
 def train(
@@ -252,7 +336,10 @@ def train(
     batch: int = 512,
     seed: int = 7,
     device: str = "cpu",
+    horizon: int = 1,
 ) -> dict[str, Any]:
+    if not 1 <= horizon <= 8:
+        raise ValueError("use a horizon from 1 to 8")
     if min(epochs, batch) < 1 or seed < 0:
         raise ValueError("use positive epochs and batch size and a nonnegative seed")
     if path.resolve() == actor_path.resolve():
@@ -262,13 +349,14 @@ def train(
     actor = rp.load(actor_path)
     checksum = digest(actor_path)
     data = collect(actor, start, count)
-    model, history = fit(data, epochs, batch, seed, device)
+    model, history = fit(data, epochs, batch, seed, device, horizon)
     info = dict(
         format=FORMAT,
         actor_sha256=checksum,
         start=start,
         count=count,
         epochs=epochs,
+        horizon=horizon,
         batch=batch,
         seed=seed,
         device=device,
@@ -325,12 +413,22 @@ def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def compare(
-    actor: Any, model: Any, *, count: int = 64, offset: int = 0, partition: str = "validation", horizon: int = 4, patience: int = 12
+    actor: Any,
+    model: Any,
+    *,
+    count: int = 64,
+    offset: int = 0,
+    partition: str = "validation",
+    horizon: int = 4,
+    patience: int = 12,
+    min_confidence: float = 0.0,
 ) -> dict[str, Any]:
     if partition not in ("validation", "test") or count < 1 or offset < 0 or offset + count > 1000:
         raise ValueError("select a seed range inside one 1000-world evaluation partition")
     if not 1 <= horizon <= 8 or patience < 1:
         raise ValueError("use 1..8 steps of lookahead and positive patience")
+    if not 0 <= min_confidence <= 1:
+        raise ValueError("confidence must be between 0 and 1")
     start = (8000 if partition == "validation" else 9000) + offset
     pairs = []
     levels = {}
@@ -339,7 +437,7 @@ def compare(
         subset = []
         for seed in range(start, start + count):
             a = rollout(actor, None, env, seed, horizon, patience)
-            b = rollout(actor, model, env, seed, horizon, patience)
+            b = rollout(actor, model, env, seed, horizon, patience, min_confidence)
             subset.append(dict(level=level, greedy=a, lookahead=b))
         levels[level] = summarize(subset)
         pairs.extend(subset)
@@ -349,6 +447,7 @@ def compare(
         count=count,
         horizon=horizon,
         patience=patience,
+        min_confidence=min_confidence,
         summary=summarize(pairs),
         levels=levels,
         pairs=pairs,
@@ -365,11 +464,13 @@ def main() -> None:
         if name == "train":
             for flag, default in (("start", 512), ("count", 128), ("epochs", 16), ("batch", 512), ("seed", 7)):
                 sub.add_argument("--" + flag, type=int, default=default)
+            sub.add_argument("--horizon", type=int, default=1, help="grow training depth by one per epoch up to this cap")
             sub.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
         else:
             sub.add_argument("--count", type=int, default=16 if name == "forecast" else 64)
             sub.add_argument("--horizon", type=int, choices=range(1, 9), default=4)
             if name == "compare":
+                sub.add_argument("--min-confidence", type=float, default=0.0)
                 sub.add_argument("--patience", type=int, default=12)
                 sub.add_argument("--offset", type=int, default=0)
                 sub.add_argument("--partition", choices=("validation", "test"), default="validation")
