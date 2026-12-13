@@ -123,6 +123,8 @@ Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini.
 
 ## Fast local runs
 
+[Train a navigation policy from planner demonstrations](docs/physics-imitation.md) with `embodied imitate train trail.pt` and evaluate it with `embodied imitate evaluate trail.pt`.
+
 [Train DQN or PPO with arena physics and evaluate held-out worlds](docs/native-training.md#physics-training-and-held-out-evaluation) using `embodied train dqn --physics` and `embodied evaluate-native` with a saved checkpoint.
 
 [Run a two-agent match and open a 3D replay](docs/arena.md), or enable automatic curriculum progression and loop recovery.
