@@ -66,7 +66,7 @@ def test_survival_is_paired_across_refills_and_lane_reuse(monkeypatch):
 
 
 def test_divergent_prefix_is_rejected(monkeypatch):
-    def mismatched(*args):
+    def mismatched(*args, **kwargs):
         return [dict(seed=8000, trace=[args[5]])]
 
     monkeypatch.setattr(sv, "run_arm", mismatched)
@@ -142,3 +142,51 @@ def test_water_uses_real_pickup_and_preserves_policy_mask(monkeypatch):
 def test_invalid_timing_options(options):
     with pytest.raises(ValueError, match="pickup-only"):
         sv.compare(None, **options)
+
+
+def test_detour_compares_on_path_collection_and_resets_budget(monkeypatch):
+    model = sv.rp.build()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        model["policy"].bias[5] = 1
+    monkeypatch.setattr(sv, "HOLDOUTS", ("wide",))
+    with pytest.raises(ValueError, match="require --water"):
+        sv.compare(model, detour=True)
+    options = dict(count=17, offset=576, holdout=True, water=True)
+    standard = sv.compare(model, lanes=2, **options)
+    report = sv.compare(model, lanes=2, detour=True, **options)
+    assert report["detour"]
+    assert report["baseline"]["redirected"] == 0 and report["extended"]["redirected"] == 2
+    for before, after in zip(standard["pairs"], report["pairs"], strict=True):
+        assert before["extended"] == after["baseline"]
+        row = after["extended"]
+        if row["seed"] in (8576, 8592):
+            assert row["detour_ticks"] == [1, 2]
+            assert row["water_pickups"] == [3] and row["drinks"] == [21]
+            assert row["pickups"] == []
+        else:
+            assert row == dict(after["baseline"], detour_ticks=[])
+
+
+def test_detour_requires_public_water_and_respects_action_masks():
+    memory = sv.Progress()
+    x = np.zeros(sv.rp.WIDTH)
+    x[10 + 147 + 24 - 7] = 1
+
+    def observe():
+        return '{"visible_cells":[{"relative_position":{"x":0,"y":-1},"entities":[{"type":"item","id":"water"}]}]}'
+
+    def unexpected():
+        pytest.fail("unexpected observation request")
+
+    assert sv.toward_water(memory, x, 5, unexpected) == 5
+    x[sv.rp.DIM] = 1
+    for slot in (0, 6, 7, 8):
+        assert sv.toward_water(memory, x, slot, unexpected) == slot
+    assert sv.toward_water(memory, x, 5, lambda: observe().replace("water", "vault_key")) == 5
+    for tick in (1, 3, 5):
+        memory.decisions = tick
+        assert sv.toward_water(memory, x, 5, observe) == 0
+    assert sv.toward_water(memory, x, 5, unexpected) == 5
+    assert memory.detours == [1, 3, 5]

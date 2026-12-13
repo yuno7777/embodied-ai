@@ -78,3 +78,27 @@ Escapes per 512 matched worlds on validation seeds 8640–8895 follow. The final
 Pair reports by level and seed, checking baseline equality. For each pair pass the two extended rows to `recurrent_physics.paired_summary` with the 80 arm first. All nine paired 95% intervals comparing lower thresholds with 80 include zero. Drinking at 80 added 63, 41 and 34 escapes over pickup alone. Keep 80 for the optional controller. The repeated worlds make these exploratory comparisons.
 
 Of the 17 baseline escapes lost with water at 80 across larger layouts, 14 ended in death with two doors open and three with three open. On familiar layouts, 45 of 46 losses were deaths and one was a timeout. A timing change alone has little support. Next, compare routes before and after pickup to identify where the agent loses progress.
+
+## Short detours toward visible water
+
+```sh
+embodied survival actor.pt --water --detour --offset 640 --count 256 --holdout
+embodied survival actor.pt --water --detour --offset 640 --count 256
+```
+
+With `--detour`, the baseline collects water on its existing path. The extended arm may redirect movement toward a flask on a visible adjacent cell up to three times per episode. Both arms use the selected drinking rule. The controller checks the movement mask and the public item's ID, preserves key and door interactions and stops redirecting after the first water action. It uses no generator coordinates. The cap limits direct overrides, not the time to return to a route.
+
+Each extended row lists one-based `detour_ticks`. Before the first override, both arms must have identical action traces. Without any override, the entire trace must agree. On validation seeds 8640–8895 the results for the default threshold of 80 were as follows. Redirected counts episodes with at least one changed movement decision. Intervals describe the paired change in escape percentage points.
+
+| Seed | Layouts | On path | With detour | Redirected | Gained | Lost | 95% interval |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 7 | Larger | 137 / 512 | 145 | 84 | 13 | 5 | +0.20 to +3.12 |
+| 17 | Larger | 71 / 512 | 79 | 121 | 11 | 3 | +0.20 to +2.93 |
+| 27 | Larger | 74 / 512 | 82 | 94 | 9 | 1 | +0.39 to +2.93 |
+| 7 | Familiar | 951 / 1,024 | 944 | 154 | 2 | 9 | −1.37 to −0.10 |
+| 17 | Familiar | 945 / 1,024 | 932 | 238 | 6 | 19 | −2.34 to −0.20 |
+| 27 | Familiar | 928 / 1,024 | 916 | 217 | 7 | 19 | −2.44 to 0.00 |
+
+Each training seed gained eight escapes on larger layouts. The familiar layouts lost seven to thirteen escapes per seed. These are repeated validation worlds. Keep detours experimental and test whether the time remaining and confirmed door progress can predict when a detour is worthwhile.
+
+Grouping by the number of confirmed openings before the first redirection exposed a risk. After two openings, larger worlds gained 13 escapes and lost zero across the three actors, while familiar worlds gained two and lost 17. This grouping uses the original comparisons and does not simulate a policy that delays its first redirect. Door count alone may miss differences in path length. Use public crossings and hydration to estimate remaining travel cost, then validate prospectively.
