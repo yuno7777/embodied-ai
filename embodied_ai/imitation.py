@@ -14,8 +14,28 @@ from .native_rollouts import Batch, _new_env, feature_dim
 from .navigation import NavigationMap, Point, neighbors
 from .train_native import ACTIONS, TrainConfig, _masked, _save, _torch, policy_network
 
+LEVELS = ("default", "service", "vault", "cycling")
 FORMAT = "physics-clone-v1"
 DIM = feature_dim(True)
+
+
+def environment(level: str, key_actions: bool = True) -> Any:
+    from .train_navigation import challenge
+
+    if level == "default" and not key_actions:
+        return _new_env(1, "normal", True)
+    try:
+        from sim_py import PyEncodedVecEnv
+    except ImportError as exc:
+        raise RuntimeError("install sim_py with python bootstrap.py --native") from exc
+
+    if level not in LEVELS:
+        raise ValueError("unknown level")
+    cfg = challenge(level)
+    try:
+        return PyEncodedVecEnv(1, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions)
+    except TypeError as exc:
+        raise RuntimeError("rebuild the extension with python bootstrap.py --native") from exc
 
 
 class Trail:
@@ -140,11 +160,13 @@ def fit(kind: str, data: np.ndarray, epochs: int, seed: int, batch: int, device:
     return model.eval(), history
 
 
-def evaluate_clone(model: Any, kind: str, count: int, partition: str = "validation") -> dict[str, Any]:
+def evaluate_clone(
+    model: Any, kind: str, count: int, partition: str = "validation", *, level: str = "default", key_actions: bool = False
+) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000:
         raise ValueError("use 1 to 1000 validation or test worlds")
     start = 8000 if partition == "validation" else 9000
-    env = _new_env(1, "normal", True)
+    env = environment(level, key_actions)
     torch = _torch()
     model = model.cpu().eval()
     episodes = []
@@ -168,7 +190,15 @@ def evaluate_clone(model: Any, kind: str, count: int, partition: str = "validati
                     episodes.append(dict(seed=seed, ticks=ticks, reward=reward, outcome=env.terminal_reasons()[0]))
                     break
     wins = sum(e["outcome"] == "escaped" for e in episodes)
-    return dict(partition=partition, escapes=wins, escape_rate=wins / count, actions=dict(actions), episodes=episodes)
+    return dict(
+        level=level,
+        key_actions=key_actions,
+        partition=partition,
+        escapes=wins,
+        escape_rate=wins / count,
+        actions=dict(actions),
+        episodes=episodes,
+    )
 
 
 def load_clone(path: Path) -> tuple[Any, dict[str, Any]]:
@@ -224,6 +254,8 @@ def main() -> None:
         training.add_argument("--" + name, type=int, default=default)
     evaluation = commands.add_parser("evaluate", help="run greedy inference without the teacher")
     evaluation.add_argument("path", type=Path)
+    evaluation.add_argument("--level", choices=LEVELS, default="default")
+    evaluation.add_argument("--key-actions", action="store_true", help="use matching keys and doors only")
     evaluation.add_argument("--count", type=int, default=64)
     evaluation.add_argument("--partition", choices=("validation", "test"), default="validation")
     args = vars(parser.parse_args())
