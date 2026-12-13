@@ -67,8 +67,52 @@ def test_survival_is_paired_across_refills_and_lane_reuse(monkeypatch):
 
 def test_divergent_prefix_is_rejected(monkeypatch):
     def mismatched(*args):
-        return [dict(seed=8000, trace=[args[-1]])]
+        return [dict(seed=8000, trace=[args[5]])]
 
     monkeypatch.setattr(sv, "run_arm", mismatched)
     with pytest.raises(ValueError, match="divergence"):
         sv.compare(None, count=1)
+
+
+def test_water_is_optional_and_requires_two_actions():
+    standard = sv.rp.environment("wide")
+    water = sv.rp.environment("wide", water_actions=True)
+    index = sv.rp.DIM + 8
+    before = standard.reset([0], [(8576, [1, 1])])[0]
+    after = water.reset([0], [(8576, [1, 1])])[0]
+    assert not before[index] and after[index]
+    np.testing.assert_array_equal(np.delete(before, index), np.delete(after, index))
+    with pytest.raises(ValueError):
+        standard.step(np.array([8], dtype=np.int64))
+    take = np.array([8], dtype=np.int64)
+    picked = water.step(take)[0]
+    assert picked[index] and picked[2] < after[2]
+    for _ in range(18):
+        row = water.step(np.array([5], dtype=np.int64))[0]
+    assert row[2] == pytest.approx(0.79)
+    drank = water.step(take)[0]
+    assert drank[2] == pytest.approx(0.98)
+    assert not drank[index]
+    restored = water.reset([0], [(8576, [1, 1, 8] + [5] * 18 + [8])])[0]
+    np.testing.assert_array_equal(restored[:-3], drank[:-3])
+    with pytest.raises(ValueError, match="refill"):
+        native.PyEncodedVecEnv(1, physics=True, key_actions=True, evaluation_refill=20, water_actions=True)
+    with pytest.raises(ValueError, match="either"):
+        sv.compare(None, water=True, refill=20)
+
+
+def test_water_uses_real_pickup_and_preserves_policy_mask(monkeypatch):
+    actor = sv.rp.build()
+    with torch.no_grad():
+        for p in actor.parameters():
+            p.zero_()
+        actor["policy"].bias[1] = 1
+        actor["policy"].bias[8] = 10
+    monkeypatch.setattr(sv, "HOLDOUTS", ("wide",))
+    result = sv.compare(actor, count=1, offset=576, water=True, holdout=True)
+    row = result["pairs"][0]["extended"]
+    assert row["water_ticks"] == [3, 21]
+    assert row["water_pickups"] == [3]
+    assert row["drinks"] == [21]
+    assert 3 not in row["pickups"]
+    assert result["refill"] is None

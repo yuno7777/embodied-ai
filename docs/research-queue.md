@@ -13,6 +13,6 @@
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Keep wide and five-room generators outside training. Measure how often a public planner completes each within the survival budget.
 7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Measure demonstration quality by layout and failure stage before testing another ordering or reweighting.
-8. Compare purposeful water collection against the free-refill diagnostic. Keep the restricted nine-action benchmark intact and measure detour cost.
+8. [On-path water collection](survival.md#collecting-water-under-normal-resource-rules) gained 39–60 escapes per 512 larger worlds. Test bounded detours against this control, separate pickup and consumption costs, and examine losses on familiar layouts.
 
 After each measured batch, record the evidence, retire completed items and reprioritize the next experiments from observed failures.

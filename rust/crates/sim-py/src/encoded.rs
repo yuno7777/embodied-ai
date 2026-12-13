@@ -30,6 +30,7 @@ fn encode(
     env: &Environment,
     motion: Option<&Motion>,
     key_actions: bool,
+    water_actions: bool,
 ) -> Choices {
     if let Some(body) = motion {
         let m = body.sensors(env);
@@ -125,6 +126,17 @@ fn encode(
                 }
                 "item" => {
                     row[k + 147] = 1.;
+                    if water_actions
+                        && x == 0
+                        && y == 0
+                        && entity.id == "water"
+                        && allowed("pickup")
+                        && agent.inventory.len() < capacity
+                    {
+                        choices[8] = Some(Action::Pickup {
+                            item_id: Some(entity.id.clone()),
+                        });
+                    }
                     if x == 0
                         && y == 0
                         && (!key_actions || entity.id.ends_with("_key"))
@@ -161,6 +173,11 @@ fn encode(
             item_id: Some(id.clone()),
         });
     }
+    if water_actions && allowed("use_item") && agent.inventory.iter().any(|id| id == "water") {
+        choices[8] = Some(Action::UseItem {
+            item_id: "water".into(),
+        });
+    }
     if !key_actions && allowed("use_item") {
         choices[8] = agent.inventory.iter().min().map(|id| Action::UseItem {
             item_id: id.clone(),
@@ -180,6 +197,7 @@ struct Lane {
     choices: Choices,
     trace: Vec<u8>,
     refill: u8,
+    water_actions: bool,
 }
 
 impl Lane {
@@ -201,6 +219,7 @@ impl Lane {
             &self.env,
             self.motion.as_ref(),
             self.key_actions,
+            self.water_actions,
         );
         let truncated = self.env.done
             && matches!(
@@ -224,6 +243,7 @@ pub struct PyEncodedVecEnv {
     key_actions: bool,
     rewards: RewardConfig,
     refill: u8,
+    water_actions: bool,
     lanes: Vec<Lane>,
     size: usize,
 }
@@ -251,6 +271,7 @@ impl PyEncodedVecEnv {
             &env,
             motion.as_ref(),
             self.key_actions,
+            self.water_actions,
         );
         let mut lane = Lane {
             env,
@@ -259,6 +280,7 @@ impl PyEncodedVecEnv {
             choices,
             trace: vec![],
             refill: self.refill,
+            water_actions: self.water_actions,
         };
         for &slot in trace {
             if !lane.valid(slot as usize) {
@@ -275,7 +297,8 @@ impl PyEncodedVecEnv {
 #[pymethods]
 impl PyEncodedVecEnv {
     #[new]
-    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false, key_actions=false, *, evaluation_refill=0))]
+    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false, key_actions=false, *, evaluation_refill=0, water_actions=false))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         num_envs: usize,
         observation_mode: &str,
@@ -284,7 +307,13 @@ impl PyEncodedVecEnv {
         physics: bool,
         key_actions: bool,
         evaluation_refill: u8,
+        water_actions: bool,
     ) -> PyResult<Self> {
+        if water_actions && (!physics || !key_actions || evaluation_refill != 0) {
+            return Err(PyValueError::new_err(
+                "water actions require key-action physics without a refill",
+            ));
+        }
         if evaluation_refill > 99 || (evaluation_refill > 0 && !(physics && key_actions)) {
             return Err(PyValueError::new_err(
                 "use 0..99 refill units with key-action physics",
@@ -316,6 +345,7 @@ impl PyEncodedVecEnv {
             key_actions,
             rewards,
             refill: evaluation_refill,
+            water_actions,
             lanes: Vec::new(),
             size: num_envs,
         })
@@ -442,7 +472,7 @@ impl PyEncodedVecEnv {
             .filter(|e| {
                 matches!(
                     e.kind.as_str(),
-                    "ItemPickedUp" | "DoorOpened" | "DehydrationDamage"
+                    "ItemPickedUp" | "DoorOpened" | "DehydrationDamage" | "ItemConsumed"
                 )
             })
             .map(|e| (e.kind.clone(), e.step))

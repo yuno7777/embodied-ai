@@ -31,3 +31,27 @@ Validation seeds 8064–8319, 32 lanes, uniform training. Familiar rows cover fo
 | 27 | Larger | 99 | 32 / 512 | 343 | 169 | 0 |
 
 On larger layouts the seed 7 change with 99 units was +71.09 percentage points (95% interval +66.99 to +75.20). The original 428 deaths included 213 with two pickups and two doors open, and 182 with three pickups and two doors open. Only one of the 512 original episodes met the short-loop criterion. The median second opening among agents that reached it happened at tick 83 for deaths and 61.5 for escapes. This association motivates testing earlier navigation decisions under the unchanged budget.
+
+## Collecting water under normal resource rules
+
+```sh
+embodied survival actor.pt --water --offset 640 --count 256
+embodied survival actor.pt --water --offset 640 --count 256 --holdout
+```
+
+The optional controller picks up the public water flask when the policy reaches its cell. It drinks once hydration is at most 80. It does not route toward water. Both actions use normal time, inventory and motion rules. Drinking restores 20 units before the normal tick drain. The simulator rejects combining this experiment with a free refill.
+
+Only the optional controller sees the extra availability bit in slot 8. The frozen GRU sees the original mask and receives the executed previous action including slot 8. The intervention can affect subsequent decisions through inventory, motion and recurrent state. The paired check requires matching actions before the first intervention. The output separates water actions, confirmed flask pickups and drinks from key pickups. Each lane starts with fresh intervention state.
+
+The following validation results use seeds 8640–8895, 32 lanes, and uniform GRUs trained with seeds 7, 17 and 27. These worlds are separate from the refill comparison. Gained and lost count paired escape changes. The interval is for the change in escape percentage points relative to the original restricted GRU.
+
+| Seed | Family | Baseline | Water | Drank | Gained | Lost | 95% interval |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 7 | Familiar | 928 / 1,024 | 951 | 874 | 35 | 12 | +0.88 to +3.71 |
+| 17 | Familiar | 928 / 1,024 | 945 | 908 | 31 | 14 | +0.20 to +3.03 |
+| 27 | Familiar | 915 / 1,024 | 928 | 906 | 33 | 20 | −0.29 to +2.83 |
+| 7 | Larger | 77 / 512 | 137 | 379 | 70 | 10 | +8.20 to +15.43 |
+| 17 | Larger | 29 / 512 | 71 | 361 | 47 | 5 | +5.47 to +11.14 |
+| 27 | Larger | 35 / 512 | 74 | 359 | 41 | 2 | +5.08 to +10.16 |
+
+This tests a hand-written controller with an expanded action interface. The policy weights are unchanged. Gains are consistent on larger layouts, but each seed also loses some previously successful episodes. Keep water optional for comparable benchmarks.
