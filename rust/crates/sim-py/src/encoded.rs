@@ -413,7 +413,7 @@ impl PyEncodedVecEnv {
         let width = self.width();
         let mut data = vec![0f32; width * self.size];
         py.allow_threads(|| {
-            if !parallel || self.size < 8 {
+            if !parallel || self.size < 8 || rayon::current_num_threads() == 1 {
                 for ((lane, slot), row) in self
                     .lanes
                     .iter_mut()
