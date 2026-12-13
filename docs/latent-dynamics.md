@@ -85,3 +85,45 @@ embodied dynamics compare actor.pt model-7.pt --count 64 --min-confidence 0.8 --
 The default single lane retains the scalar reference. With 2–256 lanes the comparison batches the frozen GRU and native environment steps on CPU. Search runs only for stalled worlds, with a separate visit history and depth counts for each episode. Refilled slots start with empty recurrent state and the new episode's own position history. Output remains in seed order. The same options apply to fixed-depth search. Near-ties in floating point scores can change decisions across devices or batch sizes, so check the paired reports for each new checkpoint.
 
 On validation seeds 8000–8063 with all four layouts, the seed 7 GRU and multi-step model produced identical paired reports across three alternating CPU runs. Median comparison time excluding checkpoint loading was 8.06 s at one lane and 1.53 s at 32 lanes (5.25×). The adaptive trace check matched all 22,678 actions and depth histograms covering 554 searches. This measures both controllers together with one Torch thread and six Rayon workers.
+
+## Forecast calibration
+
+Reproduce the comparison using the same frozen seed 7 actor for all six models. The seed below controls the dynamics initialization. Use the default 16 epochs, 512-row batches and training seeds 512–639.
+
+```sh
+for seed in 7 17 27; do
+  for steps in 1 4; do
+    path="world-$seed-$steps.pt"
+    embodied dynamics train actor.pt "$path" --seed "$seed" --horizon "$steps"
+    embodied dynamics forecast actor.pt "$path" --count 16 --horizon 4 > "$path.forecast.json"
+    embodied dynamics compare actor.pt "$path" --count 128 --offset 320 --lanes 32 --horizon 4 --min-confidence 0.8 > "$path.search.json"
+  done
+done
+```
+
+Forecasts replay identical recorded actions on validation seeds 8000–8015. There were 7,535 one-step starts and 7,343 four-step starts. The reliability report compares the probability of the most likely crossing class against its correctness. Expected calibration error (ECE) is the sample-weighted mean absolute gap across ten equal-width bins, including probability one in the last bin. Coverage counts the share with confidence at least 0.8. It describes individual predictions, while the controller requires all candidate actions to clear the threshold.
+
+Mask ECE pools predicted action availability against observed legality. The mask Brier score averages squared probability error across these same entries. Both exclude terminal successors and the forced wait action. Null indicates an empty subset. Lower values are better for both errors. The existing exact-mask metric continues to include every action and terminal row.
+
+| Seed | Training steps per rollout | Depth 4 accuracy | Mean confidence | ECE | Coverage | Accuracy within coverage | Mask Brier | Mask ECE |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 1 | 80.40% | 95.48% | .1508 | 90.89% | 83.31% | .0693 | .0555 |
+| 7 | 4 | 87.42% | 91.66% | .0426 | 83.47% | 93.88% | .0462 | .0053 |
+| 17 | 1 | 79.69% | 95.16% | .1546 | 90.39% | 82.57% | .0660 | .0503 |
+| 17 | 4 | 88.33% | 91.67% | .0335 | 83.58% | 94.12% | .0523 | .0135 |
+| 27 | 1 | 80.54% | 95.75% | .1537 | 91.62% | 82.91% | .0640 | .0479 |
+| 27 | 4 | 88.03% | 90.99% | .0296 | 82.39% | 93.70% | .0464 | .0088 |
+
+Four-step training reduced fourth-step overconfidence for every initialization. The first-step tradeoff went the other way. Accuracy fell from 97.70–98.26% to 97.07–97.45%, and ECE rose from .0013–.0051 to .0191–.0202.
+
+### Does calibration improve adaptive control?
+
+On 512 familiar validation worlds (8320–8447), the frozen greedy actor escaped 481 times. Pair the two search reports by level and seed, then compare their lookahead episodes with `recurrent_physics.paired_summary`. The first number in each pair uses one-step training, the second uses four-step training. Both controllers can search up to four steps.
+
+| Dynamics seed | Escapes | Changes to GRU actions | Changes on 31 greedy failures | Gained / lost vs one-step | Paired escape change, 95% interval (pp) |
+| ---: | --- | --- | --- | --- | --- |
+| 7 | 483 → 483 | 175 → 116 | 102 → 65 | 3 / 3 | −0.98 to +0.98 |
+| 17 | 482 → 482 | 183 → 108 | 96 → 57 | 4 / 4 | −1.17 to +1.17 |
+| 27 | 482 → 481 | 215 → 107 | 129 → 70 | 4 / 5 | −1.37 to +0.98 |
+
+Changes count decisions where the search overrode the actor in its current state. The failure subset is defined by the original greedy outcome. The controller intervened less often after four-step training, with no clear escape improvement. Keep the default greedy policy. The shared worlds and repeated actor limit generalization. Check calibration specifically at stalled states before using a different search threshold.

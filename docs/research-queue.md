@@ -2,7 +2,7 @@
 
 ## Current evidence
 
-[Multi-step forecasts and adaptive search](latent-dynamics.md) improve four-step prediction in one training run. Neither search controller beat the frozen GRU on seeds 9512–9767. Keep the policy default unchanged. Reserve test seeds 9768–9999 for a frozen comparison. Use validation seeds 8000–8999 for development.
+[Multi-step forecasts and adaptive search](latent-dynamics.md) improved four-step crossing accuracy across three dynamics initializations. Neither search controller beat the frozen GRU on seeds 9512–9767. Keep the policy default unchanged. Reserve test seeds 9768–9999 for a frozen comparison. Use validation seeds 8000–8999 for development.
 
 ## Next experiments
 
@@ -10,7 +10,7 @@
 2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. [Survival tracking](survival.md#survival-performance-checks) now has paired trace and performance checks. Repeat on additional host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
-5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
+5. [Calibration](latent-dynamics.md#forecast-calibration) improved at depth four, but control did not. Compare crossing and mask reliability at stalled decisions with ordinary trajectory starts before adjusting the threshold.
 6. Keep wide and five-room generators outside training. The [public planner](recurrent-curriculum.md#public-planner-audit) escaped 15/256. [Third-key timing](recurrent-curriculum.md#time-after-the-second-door) suggests testing shorter final approaches on the same worlds.
 7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Only 5/1,024 demonstrations failed. Compare third-key search efficiency across actors before reweighting demonstrations.
 8. [On-path water collection](survival.md#collecting-water-under-normal-resource-rules) gained 39–60 escapes per 512 larger worlds. [Drink timing](survival.md#does-drink-timing-matter) showed no clear winner. [Short detours](survival.md#short-detours-toward-visible-water) helped larger layouts but hurt familiar ones. Evaluate gating with public hydration and door progress on fresh validation seeds before touching the test split.
