@@ -134,6 +134,7 @@ def evaluate(
     trace: bool = False,
     terminal_sensors: bool = False,
     survival_refill: int | None = None,
+    water_actions: bool = False,
     timings: Counter[str] | None = None,
     offset: int = 0,
     controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
@@ -149,7 +150,7 @@ def evaluate(
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable, use auto or cpu")
     lanes = min(lanes, count)
-    env = environment(level, lanes=lanes, evaluation_refill=survival_refill or 0)
+    env = environment(level, lanes=lanes, evaluation_refill=survival_refill or 0, water_actions=water_actions)
     if survival_refill is not None and not hasattr(env, "survival_events"):
         raise RuntimeError("rebuild sim_py with python bootstrap.py --native for survival profiling")
     if lanes > 1 and not hasattr(env, "discard_finished"):
@@ -176,7 +177,13 @@ def evaluate(
         while active:
             if timings is not None:
                 then = perf_counter_ns()
-            scores, hidden = forward(model, torch.from_numpy(x[:, None]).to(device), None if reset_memory else hidden)
+            # Keep the new affordance out of the frozen GRU. Only the optional
+            # controller sees it. Subsequent inputs still encode the executed action.
+            policy_input = x
+            if water_actions:
+                policy_input = x.copy()
+                policy_input[:, DIM + 8] = 0
+            scores, hidden = forward(model, torch.from_numpy(policy_input[:, None]).to(device), None if reset_memory else hidden)
             slots = scores.argmax(-1).flatten().cpu().numpy()
             if timings is not None:
                 now = perf_counter_ns()
@@ -217,6 +224,8 @@ def evaluate(
                 episodes[active[i]]["outcome"] = reasons[i]
                 if survival_refill is not None:
                     events = env.survival_events(i)
+                    if water_actions:
+                        episodes[active[i]]["drinks"] = [tick for kind, tick in events if kind == "ItemConsumed"]
                     episodes[active[i]].update(
                         pickups=[tick for kind, tick in events if kind == "ItemPickedUp"],
                         opens=[tick for kind, tick in events if kind == "DoorOpened"],

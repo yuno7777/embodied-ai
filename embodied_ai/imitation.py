@@ -20,11 +20,13 @@ FORMAT = "physics-clone-v1"
 DIM = feature_dim(True)
 
 
-def environment(level: str, key_actions: bool = True, *, lanes: int = 1, evaluation_refill: int = 0) -> Any:
+def environment(level: str, key_actions: bool = True, *, lanes: int = 1, evaluation_refill: int = 0, water_actions: bool = False) -> Any:
     from .train_navigation import challenge
 
     if not 0 <= evaluation_refill <= 99 or (evaluation_refill and not key_actions):
         raise ValueError("use 0..99 refill units with key-action physics")
+    if water_actions and (evaluation_refill or not key_actions):
+        raise ValueError("water actions require key-action physics without a refill")
     if level == "default" and not key_actions:
         return _new_env(lanes, "normal", True)
     try:
@@ -51,6 +53,8 @@ def environment(level: str, key_actions: bool = True, *, lanes: int = 1, evaluat
         raise ValueError("unknown level")
     try:
         options: dict[str, Any] = {"evaluation_refill": evaluation_refill} if evaluation_refill else {}
+        if water_actions:
+            options["water_actions"] = True
         return PyEncodedVecEnv(
             lanes, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions, **options
         )

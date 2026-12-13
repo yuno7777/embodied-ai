@@ -1,4 +1,4 @@
-"""Measure frozen-policy survival with and without a one-time hydration refill."""
+"""Compare frozen-policy survival under a refill or on-path water collection."""
 
 from __future__ import annotations
 
@@ -27,12 +27,13 @@ class Progress:
     route: list[Point] = field(default_factory=lambda: [(0, 0)])
     contacts: int = 0
     loops: int = 0
+    water_attempts: int = 0
     idle: int = 0
     longest_idle: int = 0
 
     def observe(self, motion: Any, previous: int) -> None:
         self.contacts += int(motion[7])
-        if previous in (6, 7):
+        if previous in (6, 7, 8):
             self.route = [self.cell]
             self.idle = 0
         for index, crossed in enumerate(motion[8:12]):
@@ -48,21 +49,33 @@ class Progress:
                 self.route = [self.cell]
             self.idle = 0
             return
-        if previous not in (6, 7):
+        if previous not in (6, 7, 8):
             self.idle += 1
             self.longest_idle = max(self.longest_idle, self.idle)
 
 
-def run_arm(actor: Any, level: str, count: int, offset: int, lanes: int, amount: int) -> list[dict[str, Any]]:
+def run_arm(actor: Any, level: str, count: int, offset: int, lanes: int, amount: int, water: bool = False) -> list[dict[str, Any]]:
     progress = [Progress() for _ in range(count)]
 
     def record(i: int, x: Any, hidden: Any, scores: Any, slot: int, previous: int) -> int:
         if previous >= 0:
             progress[i].observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], previous)
+        if water and x[rp.DIM + 8] and (progress[i].water_attempts == 0 or round(float(x[2]) * 100) <= 80):
+            progress[i].water_attempts += 1
+            return 8
         return slot
 
     result = rp.evaluate(
-        actor, level, count, offset=offset, lanes=lanes, trace=True, terminal_sensors=True, survival_refill=amount, controller=record
+        actor,
+        level,
+        count,
+        offset=offset,
+        lanes=lanes,
+        trace=True,
+        terminal_sensors=True,
+        survival_refill=amount,
+        water_actions=water,
+        controller=record,
     )
     rows: list[dict[str, Any]] = result["episodes"]
     for row, memory in zip(rows, progress, strict=True):
@@ -73,6 +86,7 @@ def run_arm(actor: Any, level: str, count: int, offset: int, lanes: int, amount:
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     deaths = [row for row in rows if row["outcome"] == "dead"]
     return dict(
+        drank_water=sum(bool(r.get("drinks")) for r in rows),
         episodes_with_loops=sum(r["loops"] > 0 for r in rows),
         outcomes=dict(Counter(row["outcome"] for row in rows)),
         truncations=sum(row["truncated"] for row in rows),
@@ -85,19 +99,33 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, refill: int = 50, holdout: bool = False) -> dict[str, Any]:
-    if not 1 <= refill <= 99:
+def compare(
+    actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, refill: int | None = None, holdout: bool = False, water: bool = False
+) -> dict[str, Any]:
+    if water and refill is not None:
+        raise ValueError("choose either water actions or a free refill")
+    if refill is None and not water:
+        refill = 50
+    if refill is not None and not 1 <= refill <= 99:
         raise ValueError("use a refill of 1..99 units")
     pairs = []
     levels = {}
     for level in HOLDOUTS if holdout else LEVELS:
-        arms = [run_arm(actor, level, count, offset, lanes, amount) for amount in (0, refill)]
+        arms = [run_arm(actor, level, count, offset, lanes, 0), run_arm(actor, level, count, offset, lanes, refill or 0, water)]
         subset = []
         for baseline, extended in zip(*arms, strict=True):
-            # Both policies choose action 100 before the intervention. Catch any
+            # Check the shared decisions before the first intervention. Catch any
             # pre-treatment divergence instead of silently treating it as an effect.
             a, b = baseline.pop("trace"), extended.pop("trace")
-            if a[:100] != b[:100] or (min(len(a), len(b)) < 100 and baseline != extended):
+            if water:
+                first = b.index(8) if 8 in b else len(b)
+                if a[:first] != b[:first] or (8 not in b and a != b):
+                    raise ValueError(f"pre-water divergence at {level} seed {baseline['seed']}")
+                extended["water_ticks"] = [i for i, v in enumerate(b, 1) if v == 8]
+                # Keep key counts comparable when a flask was also picked up.
+                extended["water_pickups"] = [i for i in extended["pickups"] if i in extended["water_ticks"]]
+                extended["pickups"] = [i for i in extended["pickups"] if i not in extended["water_ticks"]]
+            elif a[:100] != b[:100] or (min(len(a), len(b)) < 100 and baseline != extended):
                 raise ValueError(f"pre-refill divergence at {level} seed {baseline['seed']}")
             subset.append(dict(level=level, baseline=baseline, extended=extended))
         pairs.extend(subset)
@@ -107,7 +135,8 @@ def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, re
         offset=offset,
         lanes=lanes,
         refill=refill,
-        refill_tick=100,
+        refill_tick=None if water else 100,
+        water_actions=water,
         levels=levels,
         summary=rp.paired_summary(pairs, "baseline", "extended"),
         baseline=summarize([p["baseline"] for p in pairs]),
@@ -119,8 +148,11 @@ def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, re
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    for key, value in (("count", 64), ("offset", 0), ("lanes", 32), ("refill", 50)):
+    for key, value in (("count", 64), ("offset", 0), ("lanes", 32)):
         parser.add_argument("--" + key, type=int, default=value)
+    intervention = parser.add_mutually_exclusive_group()
+    intervention.add_argument("--refill", type=int)
+    intervention.add_argument("--water", action="store_true", help="pick up water underfoot and drink at 80 hydration or below")
     parser.add_argument("--holdout", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("path")
