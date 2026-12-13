@@ -1,0 +1,83 @@
+import json
+
+import numpy as np
+import pytest
+
+from embodied_ai import recurrent_physics as rp
+from embodied_ai.navigation import NavigationMap
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("sim_py")
+
+
+def test_case_cannot_steal_an_unlock_command():
+    # This vault layout places an open supply case beside the service gate.
+    env = rp.environment("vault")
+    grid = rp.environment("vault", key_actions=False)
+    teacher = NavigationMap()
+    trace = []
+    env.reset([0], [(3, [])])
+    for _ in range(50):
+        obs = json.loads(env.public_observation(0))
+        teacher.observe(obs)
+        action = teacher.plan(obs)
+        trace.append(action)
+        row = env.step(np.array([action], dtype=np.int64))
+        if action == 6:
+            break
+    assert trace[-1] == 6
+    restored = env.reset([0], [(3, trace)])
+    np.testing.assert_array_equal(restored[:, :-3], row[:, :-3])
+    grid.reset([0], [(3, trace)])
+
+    def door_state(world):
+        observation = json.loads(world.public_observation(0))
+        return next(e["state"] for c in observation["visible_cells"] for e in c["entities"] if e["id"] == "service_door")
+
+    assert door_state(env) == "open"
+    assert door_state(grid) == "locked"
+
+
+def test_learner_trajectory_records_executed_actions_and_expert_labels():
+    learner = rp.build()
+    with torch.no_grad():
+        for p in learner.parameters():
+            p.zero_()
+        learner["policy"].bias[5] = 1
+    data = rp.episode(rp.environment("default"), 3, learner)
+    assert data.shape[1] == rp.WIDTH + 1
+    assert not data[0, rp.DIM + rp.ACTIONS : -1].any()
+    assert np.all(data[1:, rp.DIM + rp.ACTIONS + 5] == 1)
+    assert np.any(data[:, -1] != 5)
+    assert np.all(data[np.arange(len(data)), rp.DIM + data[:, -1].astype(int)] == 1)
+
+
+def test_recurrent_checkpoint_evaluates_with_no_map_or_teacher(tmp_path, monkeypatch):
+    path = tmp_path / "recurrent.pt"
+    info = rp.train(path, worlds=1, epochs=1, dagger_worlds=1, dagger_epochs=1)
+    assert np.isfinite(info["loss"] + info["dagger_loss"]).all()
+    model = rp.load(path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("planner or map accessed at inference")
+
+    monkeypatch.setattr(NavigationMap, "observe", forbidden)
+    monkeypatch.setattr(NavigationMap, "plan", forbidden)
+    for level in rp.LEVELS:
+        r = rp.evaluate(model, level, 1)
+        assert r["episodes"][0]["seed"] == 8000
+        assert sum(r["actions"].values()) == r["episodes"][0]["ticks"]
+    assert rp.evaluate(model, "cycling", 1) == r
+    ablated = rp.evaluate(model, "vault", 1, "test", reset_memory=True)
+    assert ablated["episodes"][0]["seed"] == 9000
+
+
+def test_training_and_eval_ranges_do_not_overlap(tmp_path):
+    with pytest.raises(ValueError, match="training"):
+        rp.train(tmp_path / "bad.pt", start=7999, worlds=1, dagger_worlds=1)
+    with pytest.raises(ValueError, match="training"):
+        rp.collect(1, 8000)
+    with pytest.raises(ValueError, match="1000"):
+        rp.evaluate(None, "default", 1001)
+    with pytest.raises(ValueError, match="level"):
+        rp.environment("unknown")

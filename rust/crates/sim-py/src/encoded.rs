@@ -29,6 +29,7 @@ fn encode(
     row: &mut [f32],
     env: &Environment,
     motion: Option<&Motion>,
+    key_actions: bool,
 ) -> Choices {
     if let Some(body) = motion {
         let m = body.sensors(env);
@@ -100,7 +101,21 @@ fn encode(
                     let is_open = state == Some("open");
                     blocked |= entity.kind == "door" && !is_open;
                     row[k + 196] = row[k + 196].max(if is_open { 0.5 } else { 1. });
-                    if x.abs() + y.abs() <= 1 {
+                    // Key navigation uses only public generated-world names and inventory.
+                    // An open case must never take priority over an unlockable gate.
+                    if x.abs() + y.abs() <= 1
+                        && (!key_actions
+                            || (entity.kind == "door"
+                                && !is_open
+                                && agent.inventory.iter().any(|key| {
+                                    matches!(
+                                        (entity.id.as_str(), key.as_str()),
+                                        ("service_door", "service_key")
+                                            | ("vault_door", "vault_key")
+                                            | ("exit", "exit_key")
+                                    )
+                                })))
+                    {
                         // Match public_action_candidates sorting by kind then ID.
                         let key = (&entity.kind, &entity.id);
                         if open.is_none_or(|prev| key < prev) {
@@ -110,7 +125,11 @@ fn encode(
                 }
                 "item" => {
                     row[k + 147] = 1.;
-                    if x == 0 && y == 0 && pickup.is_none_or(|prev| &entity.id < prev) {
+                    if x == 0
+                        && y == 0
+                        && (!key_actions || entity.id.ends_with("_key"))
+                        && pickup.is_none_or(|prev| &entity.id < prev)
+                    {
                         pickup = Some(&entity.id);
                     }
                 }
@@ -142,7 +161,7 @@ fn encode(
             item_id: Some(id.clone()),
         });
     }
-    if allowed("use_item") {
+    if !key_actions && allowed("use_item") {
         choices[8] = agent.inventory.iter().min().map(|id| Action::UseItem {
             item_id: id.clone(),
         });
@@ -157,6 +176,7 @@ fn encode(
 struct Lane {
     env: Environment,
     motion: Option<Motion>,
+    key_actions: bool,
     choices: Choices,
     trace: Vec<u8>,
 }
@@ -170,7 +190,13 @@ impl Lane {
             None => self.env.step_for_training(action),
         };
         self.trace.push(slot as u8);
-        self.choices = encode(&observation, row, &self.env, self.motion.as_ref());
+        self.choices = encode(
+            &observation,
+            row,
+            &self.env,
+            self.motion.as_ref(),
+            self.key_actions,
+        );
         let truncated = self.env.done
             && matches!(
                 self.env.terminal_reason.as_deref(),
@@ -190,6 +216,7 @@ pub struct PyEncodedVecEnv {
     generator: WorldGenerator,
     mode: ObservationMode,
     physics: bool,
+    key_actions: bool,
     rewards: RewardConfig,
     lanes: Vec<Lane>,
     size: usize,
@@ -212,10 +239,17 @@ impl PyEncodedVecEnv {
         let width = self.width();
         let motion = self.physics.then(|| Motion::new(&env));
         let mut row = vec![0.; width];
-        let choices = encode(&env.observe(), &mut row, &env, motion.as_ref());
+        let choices = encode(
+            &env.observe(),
+            &mut row,
+            &env,
+            motion.as_ref(),
+            self.key_actions,
+        );
         let mut lane = Lane {
             env,
             motion,
+            key_actions: self.key_actions,
             choices,
             trace: vec![],
         };
@@ -234,13 +268,14 @@ impl PyEncodedVecEnv {
 #[pymethods]
 impl PyEncodedVecEnv {
     #[new]
-    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false))]
+    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false, key_actions=false))]
     fn new(
         num_envs: usize,
         observation_mode: &str,
         generator_config_json: Option<&str>,
         reward_config_json: Option<&str>,
         physics: bool,
+        key_actions: bool,
     ) -> PyResult<Self> {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be positive"));
@@ -265,6 +300,7 @@ impl PyEncodedVecEnv {
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
             mode: super::parse_mode(observation_mode)?,
             physics,
+            key_actions,
             rewards,
             lanes: Vec::new(),
             size: num_envs,
