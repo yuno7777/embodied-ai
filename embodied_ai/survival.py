@@ -223,6 +223,51 @@ def redirect_summary(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def detour_summary(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Match the next door by ordinal and condition escape time on two successes."""
+    pickup_delays: list[int] = []
+    drink_delays: list[int] = []
+    door_deltas = []
+    escape_deltas = []
+    redirected = baseline_doors = extended_doors = gained = lost = 0
+    for pair in pairs:
+        a, b = pair["baseline"], pair["extended"]
+        if not b["detour_ticks"]:
+            continue
+        redirected += 1
+        first = b["detour_ticks"][0]
+        for event_name, delays in (("water_pickups", pickup_delays), ("drinks", drink_delays)):
+            event = next((tick for tick in b[event_name] if tick > first), None)
+            if event is not None:
+                delays.append(event - first)
+        prior = [tick for tick in b["opens"] if tick < first]
+        if prior != [tick for tick in a["opens"] if tick < first]:
+            raise ValueError("door history differs before detour")
+        index = len(prior)
+        baseline_doors += int(len(a["opens"]) > index)
+        extended_doors += int(len(b["opens"]) > index)
+        if min(len(a["opens"]), len(b["opens"])) > index:
+            door_deltas.append(b["opens"][index] - a["opens"][index])
+        before, after = a["outcome"] == "escaped", b["outcome"] == "escaped"
+        gained += int(after and not before)
+        lost += int(before and not after)
+        if before and after:
+            escape_deltas.append(b["ticks"] - a["ticks"])
+
+    def timing(values: list[int]) -> dict[str, Any]:
+        return dict(count=len(values), median_ticks=median(values) if values else None)
+
+    return dict(
+        redirected=redirected,
+        pickup_delay=timing(pickup_delays),
+        drink_delay=timing(drink_delays),
+        next_door_delta=dict(**timing(door_deltas), baseline_reached=baseline_doors, extended_reached=extended_doors),
+        escape_delta=timing(escape_deltas),
+        gained=gained,
+        lost=lost,
+    )
+
+
 def compare(
     actor: Any,
     *,
@@ -294,6 +339,7 @@ def compare(
         baseline=summarize([p["baseline"] for p in pairs]),
         extended=summarize([p["extended"] for p in pairs]),
         pairs=pairs,
+        **({"detour_outcomes": detour_summary(pairs)} if detour else {}),
         **({"redirects": redirect_summary(pairs)} if keys else {}),
     )
 
