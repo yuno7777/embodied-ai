@@ -12,6 +12,7 @@ from typing import Any
 
 COMMANDS = {
     "arena": "arena",
+    "imitate": "imitation",
     "train": "train_native",
     "train-navigation": "train_navigation",
     "evaluate-native": "eval_native",

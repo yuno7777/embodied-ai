@@ -358,13 +358,31 @@ class Learner:
 
 
 def train(
-    cfg: TrainConfig, steps: int, *, checkpoint: Path | None = None, resume: Path | None = None, save_every: int = 0
+    cfg: TrainConfig,
+    steps: int,
+    *,
+    checkpoint: Path | None = None,
+    resume: Path | None = None,
+    save_every: int = 0,
+    init_clone: Path | None = None,
 ) -> dict[str, Any]:
     """Train for additional steps. Checkpoints are written at complete update boundaries."""
     unit = cfg.envs * (cfg.horizon if cfg.algorithm == "ppo" else 1)
     if steps < 1 or steps % unit or save_every < 0 or (save_every and checkpoint is None):
         raise ValueError(f"steps must be a positive multiple of {unit}, periodic saving requires a checkpoint")
+    if init_clone is not None:
+        from .imitation import load_clone
+
+        if resume is not None or not cfg.physics:
+            raise ValueError("--init-clone requires --physics and a fresh run without --resume")
+        clone, metadata = load_clone(init_clone)
+        if metadata["kind"] != cfg.algorithm:
+            raise ValueError("clone kind must match the training algorithm")
     learner = Learner(cfg)
+    if init_clone is not None:
+        learner.model.load_state_dict(clone.state_dict())
+        if learner.target is not None:
+            learner.target.load_state_dict(learner.model.state_dict())
     with NativeRollouts(cfg.envs, workers=cfg.workers, distributed=cfg.distributed, physics=cfg.physics) as env:
         obs = learner.restore(resume, env) if resume else env.reset([((cfg.seed + i) % 8000, []) for i in range(cfg.envs)])
         start_steps = learner.steps
@@ -414,12 +432,14 @@ def main() -> None:
     parser.add_argument("--distributed", action="store_true", help="use torchrun with one learner and one or more Gloo workers")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--save-every", type=int, default=0)
-    parser.add_argument("--resume", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path)
+    source.add_argument("--init-clone", type=Path, help="initialize fresh physics training from a matching DQN or PPO clone")
     args = vars(parser.parse_args())
     threads = args.pop("threads")
     if threads is not None and threads < 1:
         parser.error("--threads must be positive")
-    opts = {k: args.pop(k) for k in ("steps", "checkpoint", "save_every", "resume")}
+    opts = {k: args.pop(k) for k in ("steps", "checkpoint", "save_every", "resume", "init_clone")}
     try:
         if threads is not None or not (os.getenv("OMP_NUM_THREADS") or os.getenv("MKL_NUM_THREADS")):
             _torch().set_num_threads(threads or 1)
