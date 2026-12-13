@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
@@ -137,6 +138,7 @@ def evaluate(
     water_actions: bool = False,
     timings: Counter[str] | None = None,
     offset: int = 0,
+    public_override: Callable[[int, np.ndarray, int, Callable[[], str]], int] | None = None,
     controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
 ) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000 or offset < 0 or count + offset > 1000:
@@ -192,10 +194,14 @@ def evaluate(
             if controller is not None:
                 for i, episode_id in enumerate(active):
                     slots[i] = controller(episode_id, x[i], hidden[0, i], scores[i], int(slots[i]), previous[i])
-                if timings is not None:
-                    now = perf_counter_ns()
-                    timings["planning"] += now - then
-                    then = now
+            if public_override is not None:
+                for i, episode_id in enumerate(active):
+                    # Resolve public JSON only for lanes that need symbolic IDs.
+                    slots[i] = public_override(episode_id, x[i], int(slots[i]), partial(env.public_observation, i))
+            if timings is not None and (controller is not None or public_override is not None):
+                now = perf_counter_ns()
+                timings["planning"] += now - then
+                then = now
             rows = env.step(slots, parallel=len(active) > 64) if lanes > 1 else env.step(slots)
             if timings is not None:
                 timings["simulation"] += perf_counter_ns() - then
