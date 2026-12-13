@@ -14,6 +14,7 @@ COMMANDS = {
     "arena": "arena",
     "train": "train_native",
     "train-navigation": "train_navigation",
+    "evaluate-native": "eval_native",
     "evaluate": "eval_navigation",
     "finetune": "finetune_navigation",
     "throughput": "benchmark_native",

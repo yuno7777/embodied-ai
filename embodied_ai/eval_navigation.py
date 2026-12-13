@@ -37,6 +37,8 @@ class FrozenMLP:
     """Load just the weights from a train_native checkpoint, always on CPU."""
 
     def __init__(self, saved: dict[str, Any]):
+        if saved["config"].get("physics"):
+            raise ValueError("use embodied evaluate-native for physics checkpoints")
         self.name = saved["config"]["algorithm"]
         learner = Learner(TrainConfig(algorithm=self.name, envs=1, capacity=1, device="cpu"))
         self.model = learner.model.eval()
