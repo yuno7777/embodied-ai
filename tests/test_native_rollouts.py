@@ -105,3 +105,18 @@ def test_physics_features_match_arena_sensors_across_weather_and_light():
 def test_physics_requires_normal_mode():
     with pytest.raises(ValueError, match="normal"):
         NativeRollouts(1, mode="delayed", physics=True)
+
+
+def test_stepping_benchmark_preserves_paired_samples():
+    from embodied_ai.benchmark_stepping import measure
+
+    report = measure(8, 4, 2)
+    assert report["movement_actions"] == 0
+    assert measure(8, 16, 2, movement=True)["movement_actions"] > 0
+    assert len(report["parallel_ns"]) == len(report["serial_ns"]) == 2
+    ratios = [s / p for s, p in zip(report["serial_ns"], report["parallel_ns"], strict=True)]
+    assert report["median_speedup"] == pytest.approx(sum(ratios) / 2)
+    assert report["parallel_wins"] == sum(r > 1 for r in ratios)
+    for args in [(0, 5, 2), (513, 5, 2), (8, 101, 2), (8, 0, 2), (8, 4, 1)]:
+        with pytest.raises(ValueError):
+            measure(*args)

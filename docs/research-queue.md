@@ -7,7 +7,7 @@
 ## Next experiments
 
 1. [Resource sensitivity](survival.md) identified a strong hydration constraint. Test earlier key discovery under unchanged rules and report second-door timing and escape counts.
-2. Compare serial and parallel stepping across lane counts and CPU sizes. Native batching reduced median elapsed time by 18% against the prior 32-lane evaluator on one host.
+2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. Repeat with learned policy traces, pinned CPUs and multiple host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.

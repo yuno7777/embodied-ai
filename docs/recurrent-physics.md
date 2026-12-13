@@ -82,7 +82,7 @@ On Linux x86-64 with Python 3.12.16, PyTorch 2.9.1 CPU and one Torch thread, the
 
 ### Native batch stepping and stage timings
 
-Rebuild with `python bootstrap.py --native --ml` after updating. The evaluator now submits one action array for all active worlds. It refills finished slots before removing terminal lanes in order. Batches of up to 64 active worlds step serially inside Rust to avoid worker dispatch overhead. Larger batches use Rayon. Other simulator callers keep the existing threading default.
+Rebuild with `python bootstrap.py --native --ml` after updating. The evaluator now submits one action array for all active worlds. It refills finished slots before removing terminal lanes in order. Batches of up to 64 active worlds step serially inside Rust to avoid worker dispatch overhead. Larger batches use Rayon when more than one worker is available. Other simulator callers keep the existing threading default.
 
 ```sh
 embodied benchmark-recurrent actor.pt --lanes 32 --count 64 --repeats 3 --profile
@@ -94,3 +94,28 @@ Profiling adds a separate untimed-for-throughput pass. Simulation covers environ
 On the same 256 validation worlds with the seed 7 actor, 32 lanes and six Rayon workers, five alternating CPU runs gave a median 0.552 s on the previous Python stepping loop and 0.452 s with native batching. All 22,664 actions matched in the trace check. A separate three-repeat run measured 6,983 scalar and 48,103 batched ticks/s. These are local measurements and depend on host load.
 
 In a separate instrumented pass, batched inference took 0.344 s and simulation 0.209 s. Adaptive evaluation took 5.03 s including 3.62 s for inference and 0.38 s for 554 searches. Peak process RSS was 237 MiB.
+
+### Serial and parallel native stepping
+
+```sh
+for workers in 1 2; do
+  RAYON_NUM_THREADS=$workers python -m embodied_ai.benchmark_stepping --lanes 8 32 128 --ticks 96 --repeats 6
+done
+```
+
+The benchmark replays wait actions on wide worlds starting at seed 8000, checks every encoded row for equality, then alternates serial and parallel requests. Each JSON line includes the raw nanosecond samples. Reset, inference and the parity check are outside the timed region. Median speedup is the median of paired serial times divided by corresponding parallel-request times. Values above one favor requesting parallel execution. Native stepping may still run serially below eight lanes or with one worker.
+
+On Linux with nine visible AMD EPYC 9V74 CPUs, Python 3.12 and release wheels, run the same harness against the previous extension (945d7f7) and the new extension in old, new, new, old order. The table gives median milliseconds for 96 steps across 12 samples per cell. Each ratio compares against forced serial within that build.
+
+| Workers | Lanes | Old parallel request (ms) | New parallel request (ms) | Old ratio | New ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8 | 6.54 | 3.96 | 0.61 | 1.00 |
+| 1 | 32 | 21.05 | 18.57 | 0.78 | 1.04 |
+| 1 | 128 | 80.67 | 84.54 | 1.01 | 1.03 |
+| 2 | 8 | 6.79 | 10.20 | 0.73 | 0.42 |
+| 2 | 32 | 20.61 | 14.76 | 0.85 | 0.95 |
+| 2 | 128 | 61.71 | 58.83 | 1.27 | 1.36 |
+
+With one worker, stepping directly avoids dispatch when no concurrent work is possible. The benefit was clearest for small batches. The absolute time at 128 lanes rose slightly and the two-worker samples varied substantially even though dispatch still used Rayon. Keep the evaluator's existing 64-lane cutoff. Repeat with learned policy traces on isolated CPUs before adjusting multi-worker behavior. These are stepping measurements only.
+
+For a movement check, add `--movement`, use eight repeats and run with 1, 2 and 4 workers. This cycles through four directions, holding each for four ticks and waiting when blocked. The 8, 32 and 128 lane traces contained 665, 2,774 and 11,262 movement actions respectively. Encoded observations matched at every tick. At 128 lanes the median speedup was 1.68× with two workers and 1.51× with four. At 32 lanes it was 0.66× and 0.64×. The single-worker control used identical paths but still ranged from 0.85× to 1.01×, illustrating host noise.
