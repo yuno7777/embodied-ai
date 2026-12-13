@@ -175,3 +175,35 @@ To repeat the delayed ablation, set an episode flag in `Progress.observe` when t
 | 27 | Familiar | 915 | 945 | 938 | 24 / 1 |
 
 Across 4,608 actor and world pairs, delaying lost only three previous successes versus 25 for immediate priority. It also reduced total escapes from 3,092 to 3,023. Retain immediate priority as an option. These paired runs reuse the same validation worlds across actors.
+
+## Direction of the first key redirect
+
+Repeat the [visible key comparisons](#visible-key-priority) with and without water. Sum the `redirects` entries across the three training seeds and both layout groups for each water setting. Each changed episode contributes once. The report compares the first movement override to the proposed action. A reversal points opposite the proposal and a turn is perpendicular. A start replaces a nonmovement proposal. Momentum is the sign of public velocity projected onto the new direction. Zero can include sideways motion. Pickup overrides have no direction. Unchanged episodes have a null `first_redirect`.
+
+Each cell gives redirected episodes / escapes gained / escapes lost relative to the paired baseline. There were no first overrides against momentum, starts or pickups in these runs. All 9,216 episode pairs matched the previous reports after removing the new metadata.
+
+| Before first open | Change | Momentum | No water | Water |
+| --- | --- | --- | ---: | ---: |
+| Yes | Reverse | Zero | 121 / 21 / 9 | 123 / 21 / 8 |
+| Yes | Turn | Zero | 755 / 88 / 14 | 765 / 117 / 20 |
+| Yes | Turn | With | 116 / 6 / 0 | 104 / 5 / 1 |
+| No | Reverse | Zero | 96 / 17 / 0 | 100 / 27 / 1 |
+| No | Turn | Zero | 438 / 61 / 2 | 466 / 84 / 2 |
+| No | Turn | With | 96 / 12 / 0 | 84 / 8 / 0 |
+
+Early reversals account for nine of 25 no-water losses, but also 21 gains. The first action alone cannot explain later outcomes. To test suppression, repeat the delayed ablation above, skipping only movement overrides opposite the proposed movement before the first open. Do not charge skipped proposals against the override budget. Larger escape counts for actors 7, 17 and 27 were 109, 48 and 45. Familiar counts were 975, 959 and 945. Relative to immediate priority this recovered eight escapes and lost 19, leaving 3,081 escapes. Keep the current option unchanged.
+
+## Delaying water detours
+
+Repeat the [detour comparisons](#short-detours-toward-visible-water) with `--offset 896 --count 104` on seeds 8896–8999. For the gated variant increment an episode counter for every previous executed slot 6 in `Progress.observe`. In `toward_water` return the original action until this counter reaches two and `round(float(x[2]) * 100) <= 50`. Keep on-path collection and drinking enabled throughout. Check that the second opening precedes every gated detour and that episodes without gated detours match on-path collection.
+
+| Actor | Layouts | On path | Unrestricted | Gated | Gated redirects | Gated gains / losses vs on path |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 7 | Larger | 61 | 64 | 62 | 13 | 1 / 0 |
+| 17 | Larger | 27 | 34 | 28 | 13 | 1 / 0 |
+| 27 | Larger | 27 | 30 | 27 | 10 | 0 / 0 |
+| 7 | Familiar | 393 | 392 | 391 | 14 | 0 / 2 |
+| 17 | Familiar | 386 | 381 | 385 | 18 | 0 / 1 |
+| 27 | Familiar | 382 | 375 | 381 | 14 | 0 / 1 |
+
+Unrestricted detours gained 13 net escapes on larger layouts and lost 13 on familiar layouts. The gate reduced these changes to +2 and −4. Only six paired outcomes changed with gating and the actors share validation seeds. Keep both detour rules experimental.

@@ -232,6 +232,8 @@ def test_key_priority_keeps_the_same_budget_and_water_rule(monkeypatch, water):
     assert pair["baseline"]["seed"] == 8012
     assert pair["baseline"]["pickups"] == []
     assert pair["extended"]["key_changes"][:3] == [1, 2, 3]
+    assert pair["extended"]["first_redirect"] == dict(change="start", momentum="zero")
+    assert sum(g["episodes"] for g in result["redirects"]) == result["extended"]["key_redirected"]
     assert pair["extended"]["pickups"][0] == 3
     for row in pair.values():
         if isinstance(row, dict):
@@ -257,3 +259,26 @@ def test_milestone_counts_missing_outcomes_without_imputing_ticks():
     for options in (dict(refill=50), dict(water=True, detour=True)):
         with pytest.raises(ValueError, match="key priority"):
             sv.compare(None, keys=True, **options)
+
+
+@pytest.mark.parametrize(
+    "slot,selected,change,momentum",
+    [(3, 2, "reverse", "with"), (1, 3, "turn", "against"), (5, 1, "start", "zero"), (5, 7, "pickup", "na")],
+)
+def test_key_context_uses_proposal_and_projected_velocity(slot, selected, change, momentum):
+    x = np.zeros(sv.rp.WIDTH)
+    x[sv.rp.DIM - len(sv.MOTION_FEATURES) + sv.MOTION_FEATURES.index("velocity_x")] = 0.5
+    assert sv.redirect_context(x, slot, selected) == dict(change=change, momentum=momentum)
+
+
+def test_redirect_summary_partitions_pairs_at_first_change():
+    context = dict(change="reverse", momentum="zero")
+    pairs = [
+        dict(baseline=dict(outcome=a), extended=dict(outcome=b, first_redirect=context, opens=opens, key_changes=[2, 5]))
+        for a, b, opens in [("escaped", "dead", []), ("dead", "escaped", [3]), ("escaped", "escaped", [1])]
+    ]
+    pairs.append(dict(extended=dict(first_redirect=None)))
+    assert sv.redirect_summary(pairs) == [
+        dict(**context, before_first_open=False, episodes=1, gained=0, lost=0),
+        dict(**context, before_first_open=True, episodes=2, gained=1, lost=1),
+    ]
