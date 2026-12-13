@@ -6,13 +6,13 @@
 
 ## Next experiments
 
-1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Separate adjacent movement from pickup and examine losses before testing a frozen rule.
+1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Movement alone reproduced the gains. Inspect the routes of previously successful episodes lost after redirection.
 2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. Repeat with learned policy traces, pinned CPUs and multiple host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
-6. Keep wide and five-room generators outside training. Measure how often a public planner completes each within the survival budget.
-7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Measure demonstration quality by layout and failure stage before testing another ordering or reweighting.
+6. Keep wide and five-room generators outside training. The [public planner](recurrent-curriculum.md#public-planner-audit) escaped 15/256. [Third-key timing](recurrent-curriculum.md#time-after-the-second-door) suggests testing shorter final approaches on the same worlds.
+7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Only 5/1,024 demonstrations failed. Compare third-key search efficiency across actors before reweighting demonstrations.
 8. [On-path water collection](survival.md#collecting-water-under-normal-resource-rules) gained 39–60 escapes per 512 larger worlds. [Drink timing](survival.md#does-drink-timing-matter) showed no clear winner. [Short detours](survival.md#short-detours-toward-visible-water) helped larger layouts but hurt familiar ones. Evaluate gating with public hydration and door progress on fresh validation seeds before touching the test split.
 
 After each measured batch, record the evidence, retire completed items and reprioritize the next experiments from observed failures.
