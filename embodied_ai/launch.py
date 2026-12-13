@@ -16,6 +16,7 @@ COMMANDS = {
     "recurrent": "recurrent_physics",
     "benchmark-recurrent": "benchmark_recurrent",
     "dynamics": "latent_dynamics",
+    "spatial": "spatial_evaluation",
     "train": "train_native",
     "train-navigation": "train_navigation",
     "evaluate-native": "eval_native",
