@@ -29,6 +29,7 @@ class Progress:
     contacts: int = 0
     loops: int = 0
     water_attempts: int = 0
+    previous: int = -1
     decisions: int = 0
     key_changes: list[int] = field(default_factory=list)
     detours: list[int] = field(default_factory=list)
@@ -106,23 +107,26 @@ def run_arm(
     drink_at: int | None = 80,
     detour: bool = False,
     keys: bool = False,
+    device: str = "cpu",
 ) -> list[dict[str, Any]]:
     progress = [Progress() for _ in range(count)]
 
-    def record(i: int, x: Any, hidden: Any, scores: Any, slot: int, previous: int) -> int:
-        progress[i].decisions += 1
-        if previous >= 0:
-            progress[i].observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], previous)
-        if water and x[rp.DIM + 8]:
-            if progress[i].water_attempts and (drink_at is None or round(float(x[2]) * 100) > drink_at):
-                return slot
-            progress[i].water_attempts += 1
-            return 8
-        return slot
+    redirect = toward_key if keys else toward_water if detour else None
 
-    def redirect(i: int, x: Any, slot: int, observation: Callable[[], str]) -> int:
-        redirect_to = toward_key if keys else toward_water
-        return redirect_to(progress[i], x, slot, observation)
+    def decide(i: int, x: Any, slot: int, observation: Callable[[], str]) -> int:
+        # This controller uses public features only. Avoid slicing the GRU's
+        # hidden state and logits for every lane on every tick.
+        memory = progress[i]
+        memory.decisions += 1
+        if memory.previous >= 0:
+            memory.observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], memory.previous)
+        if water and x[rp.DIM + 8] and (not memory.water_attempts or (drink_at is not None and round(float(x[2]) * 100) <= drink_at)):
+            memory.water_attempts += 1
+            slot = 8
+        if redirect is not None:
+            slot = redirect(memory, x, slot, observation)
+        memory.previous = slot
+        return slot
 
     result = rp.evaluate(
         actor,
@@ -132,10 +136,10 @@ def run_arm(
         lanes=lanes,
         trace=True,
         terminal_sensors=True,
+        device=device,
         survival_refill=amount,
         water_actions=water,
-        controller=record,
-        public_override=redirect if detour or keys else None,
+        public_override=decide,
     )
     rows: list[dict[str, Any]] = result["episodes"]
     for row, memory in zip(rows, progress, strict=True):

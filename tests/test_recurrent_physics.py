@@ -257,3 +257,42 @@ def test_planner_audit_failure_stages_count_only_failed_trajectories():
     assert summary["third_pickup_after_second"] == dict(count=1, median_ticks=34)
     assert summary["escape_after_third"] == dict(count=1, median_ticks=31)
     assert summarize(rows[1:])["escape_after_third"] == dict(count=0, median_ticks=None)
+
+
+def test_survival_benchmark_compares_held_out_actions(tmp_path, monkeypatch):
+    from embodied_ai import benchmark_recurrent as bench
+
+    actor = rp.build()
+    with torch.no_grad():
+        for param in actor.parameters():
+            param.zero_()
+        actor["policy"].bias[5] = 1
+    path = tmp_path / "actor.pt"
+    torch.save(dict(format=rp.FORMAT, model=actor.state_dict()), path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(rp, "HOLDOUTS", ("wide",))
+    report = bench.benchmark(path, 3, 2, 1, "auto", survival="keys-water")
+    assert report["levels"] == ["wide"] and report["worlds"] == 3
+    assert report["survival"] == "keys-water" and report["device"] == "cpu"
+    assert report["ticks"] > 0 and report["speedup"] > 0
+    with pytest.raises(ValueError, match="survival mode"):
+        bench.benchmark(path, 3, 2, 1, "auto", survival="unknown")
+
+
+@pytest.mark.parametrize("changed_call", [2, 4])
+def test_survival_benchmark_rejects_trace_only_regressions(monkeypatch, changed_call):
+    from embodied_ai import benchmark_recurrent as bench
+    from embodied_ai import survival
+
+    monkeypatch.setattr(rp, "HOLDOUTS", ("wide",))
+    monkeypatch.setattr(rp, "load", lambda _: None)
+    calls = []
+
+    def changed(*args, **kwargs):
+        calls.append(kwargs)
+        return [dict(ticks=1, outcome="dead", trace=[int(len(calls) == changed_call)])]
+
+    monkeypatch.setattr(survival, "run_arm", changed)
+    with pytest.raises(ValueError, match=r"differ|changed"):
+        bench.benchmark(None, 2, 2, 1, "cpu", survival="detour")
+    assert all(c["water"] and c["detour"] and not c["keys"] for c in calls)

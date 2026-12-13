@@ -16,8 +16,13 @@ from typing import Any
 from . import recurrent_physics as rp
 from .train_native import _torch
 
+SURVIVAL_MODES = ("standard", "keys", "water", "keys-water", "detour")
 
-def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> dict[str, Any]:
+
+def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str, *, survival: str | None = None) -> dict[str, Any]:
+    if survival is not None and survival not in SURVIVAL_MODES:
+        raise ValueError("unknown survival mode")
+    levels = rp.LEVELS if survival is None else rp.HOLDOUTS
     if repeats < 1:
         raise ValueError("use at least one timed repeat")
     torch = _torch()
@@ -27,6 +32,25 @@ def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> 
     candidate = rp.load(path)
 
     def run(batched: bool, trace: bool = False) -> list[dict[str, Any]]:
+        if survival is not None:
+            from .survival import run_arm
+
+            reports = []
+            for level in levels:
+                rows = run_arm(
+                    candidate if batched else baseline,
+                    level,
+                    count,
+                    0,
+                    lanes if batched else 1,
+                    0,
+                    water=survival in ("water", "keys-water", "detour"),
+                    keys=survival in ("keys", "keys-water"),
+                    detour=survival == "detour",
+                    device=device if batched else "cpu",
+                )
+                reports.append(dict(level=level, episodes=rows, escapes=sum(r["outcome"] == "escaped" for r in rows)))
+            return reports
         return [
             rp.evaluate(
                 candidate if batched else baseline,
@@ -36,7 +60,7 @@ def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> 
                 device=device if batched else "cpu",
                 trace=trace,
             )
-            for level in rp.LEVELS
+            for level in levels
         ]
 
     # The full warmup is also an action-by-action regression check.
@@ -44,9 +68,12 @@ def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> 
     if reference != run(True, True):
         raise ValueError("batched actions or outcomes differ from the single-lane CPU reference")
     ticks = sum(row["ticks"] for result in reference for row in result["episodes"])
-    for result in reference:
-        for row in result["episodes"]:
-            del row["trace"]
+    # Survival already records the full trace for its event accounting. Keep
+    # checking it on timed runs without including comparisons in the timer.
+    if survival is None:
+        for result in reference:
+            for row in result["episodes"]:
+                del row["trace"]
     times: dict[str, list[float]] = {"scalar": [], "batched": []}
     for i in range(repeats):
         for name in ("scalar", "batched") if i % 2 == 0 else ("batched", "scalar"):
@@ -67,7 +94,9 @@ def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> 
         checkpoint_sha256=digest,
         device=device,
         lanes=min(lanes, count),
-        worlds=count * len(rp.LEVELS),
+        worlds=count * len(levels),
+        survival=survival,
+        levels=list(levels),
         ticks=ticks,
         escapes=sum(r["escapes"] for r in reference),
         seconds=times,
@@ -125,11 +154,14 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--device", choices=("cpu", "auto", "cuda"), default="cpu")
     parser.add_argument("--min-speedup", type=float, default=0.0)
+    parser.add_argument("--survival", choices=SURVIVAL_MODES, help="time a survival controller on larger validation layouts")
     parser.add_argument("--profile", action="store_true", help="measure stage costs in a separate pass")
     parser.add_argument("--dynamics", type=Path, help="also profile adaptive CPU search using this dynamics checkpoint")
     args = vars(parser.parse_args())
     dynamics = args.pop("dynamics")
     profiling = args.pop("profile") or dynamics is not None
+    if profiling and args["survival"] is not None:
+        parser.error("stage profiling only supports the standard recurrent benchmark")
     threshold = args.pop("min_speedup")
     if not math.isfinite(threshold) or threshold < 0:
         parser.error("use a finite nonnegative speedup threshold")
