@@ -199,3 +199,61 @@ def test_curriculum_checkpoint_and_paired_comparison(tmp_path, monkeypatch):
     assert result["summary"]["delta_ci95"] == [0.0, 0.0]
     with pytest.raises(ValueError, match="1000"):
         rp.compare(path, path, count=2, offset=999)
+
+
+def test_public_planner_audit_matches_demonstration_labels():
+    from embodied_ai import planner_audit as audit
+
+    env = rp.environment("vault")
+    demonstration = rp.episode(env, 7)
+    row = audit.rollout(env, 7)
+    np.testing.assert_array_equal(row["trace"], demonstration[:, -1])
+    assert row["ticks"] == len(demonstration)
+    assert row["pickups"] == [tick for kind, tick in env.survival_events(0) if kind == "ItemPickedUp"]
+    assert row["opens"] == [tick for kind, tick in env.survival_events(0) if kind == "DoorOpened"]
+
+
+def test_planner_audit_partitions_and_pairing():
+    from embodied_ai import planner_audit as audit
+
+    for bad in (
+        dict(training=True, holdout=True),
+        dict(training=True, actor=object()),
+        dict(count=0),
+        dict(offset=-1),
+        dict(offset=999, count=2),
+        dict(training=True, offset=8000, count=1),
+    ):
+        with pytest.raises(ValueError):
+            audit.audit(**bad)
+    training = audit.audit(count=1, offset=7999, training=True)
+    assert tuple(training["levels"]) == rp.LEVELS and training["paired"] is None
+    for part in training["levels"].values():
+        assert part["episodes"][0]["seed"] == 7999
+        assert "trace" not in part["episodes"][0]
+    report = audit.audit(count=2, offset=998, holdout=True, actor=rp.build())
+    assert tuple(report["levels"]) == rp.HOLDOUTS
+    assert report["paired"]["episodes"] == 4
+    for part in report["levels"].values():
+        assert [p["planner"]["seed"] for p in part["episodes"]] == [8998, 8999]
+        for name in ("planner", "policy"):
+            assert sum(part[name]["outcomes"].values()) == 2
+            assert part[name]["steps"] == sum(p[name]["ticks"] for p in part["episodes"])
+
+
+def test_planner_audit_failure_stages_count_only_failed_trajectories():
+    from embodied_ai.planner_audit import summarize
+
+    rows = [
+        dict(outcome="escaped", ticks=110, pickups=[2, 20, 79], opens=[10, 45, 108]),
+        dict(outcome="dead", ticks=149, pickups=[1, 20], opens=[10], dehydration_ticks=50),
+        dict(outcome="timeout", ticks=200, pickups=[], opens=[], dehydration_ticks=0),
+    ]
+    summary = summarize(rows)
+    assert summary["failed_steps"] == 349
+    assert summary["failures_with_dehydration"] == 1
+    assert summary["failure_stage"] == {"2 pickups, 1 doors": 1, "0 pickups, 0 doors": 1}
+    assert summary["second_open"] == dict(count=1, median_tick=45)
+    assert summary["third_pickup_after_second"] == dict(count=1, median_ticks=34)
+    assert summary["escape_after_third"] == dict(count=1, median_ticks=31)
+    assert summarize(rows[1:])["escape_after_third"] == dict(count=0, median_ticks=None)

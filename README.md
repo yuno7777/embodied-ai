@@ -131,6 +131,8 @@ Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini.
 
 [Profile survival and confirmed door progress](docs/survival.md) with `embodied survival actor.pt --holdout`.
 
+[Audit demonstrated routes and compare the planner with a frozen policy](docs/recurrent-curriculum.md#public-planner-audit) using `embodied planner-audit --holdout --actor gru.pt`.
+
 [Train a navigation policy from planner demonstrations](docs/physics-imitation.md) with `embodied imitate train trail.pt` and evaluate it with `embodied imitate evaluate trail.pt`.
 
 [Train DQN or PPO with arena physics and evaluate held-out worlds](docs/native-training.md#physics-training-and-held-out-evaluation) using `embodied train dqn --physics` and `embodied evaluate-native` with a saved checkpoint.

@@ -132,3 +132,7 @@ The first pair of columns after the layout describes the training seed and wheth
 On larger worlds without water, the second door opened in 487→508, 465→504 and 443→485 episodes respectively. Among episodes reaching it in both arms, 98/487, 126/464 and 109/436 got there earlier, while 23, 40 and 37 got there later. The median paired change was zero in all three comparisons. The first pickup was earlier in 94, 151 and 161 matched episodes and later in none. The report counts confirmed events, excludes flask pickups and excludes unmatched milestones from timing comparisons.
 
 Keep the controller optional. These validation layouts have been used repeatedly and the intervention sometimes loses a previously successful episode. Separate the effect of stepping toward a key from picking it up before testing a frozen controller.
+
+### Movement versus pickup
+
+Repeat the six no-water comparisons with two restrictions on `toward_key`. For pickup only, return the original slot whenever `x[rp.DIM + 7]` is zero. For movement only, return it whenever the same mask entry is nonzero. Keep the 12-change cap and interactions unchanged. On validation seeds 8640–8895, pickup alone made zero changes in 4,608 actor-world pairs. Movement alone reproduced all reported episode outcomes, ticks and confirmed milestones of the combined controller. These actors already collected keys underfoot. This finding need not hold for other checkpoints.
