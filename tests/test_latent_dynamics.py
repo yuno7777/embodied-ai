@@ -277,3 +277,32 @@ def test_search_replay_rejects_invalid_settings(opts):
 
     with pytest.raises(ValueError):
         replay.compare(None, None, **opts)
+
+
+def test_search_sweep_reuses_only_greedy_prefixes(monkeypatch):
+    from embodied_ai import search_replay as replay
+
+    actor = ld.rp.build()
+    model = ld.build()
+    with torch.no_grad():
+        for param in actor.parameters():
+            param.zero_()
+        actor["policy"].bias[5] = 1
+    monkeypatch.setattr(ld, "LEVELS", ("default",))
+
+    def compare(triggers):
+        return replay.compare(actor, model, count=1, offset=5, patience=2, confidence=0, triggers=triggers)
+
+    first = compare(None)
+    sweep = compare([3, 1, 999])["comparisons"]
+    assert [s["trigger"] for s in sweep] == [1, 3, 999]
+    assert sweep[0]["episodes"] == first["episodes"]
+    assert sweep[1] == compare([3])["comparisons"][0]
+    rows = [s["episodes"][0] for s in sweep]
+    assert [r["tick"] for r in rows] == [3, 5, None]
+    assert rows[0]["selected"] != rows[0]["greedy"] == 5
+    assert rows[0]["options"][5] == rows[1]["options"][5]
+    assert rows[0]["outcome"] == rows[-1]["outcome"]
+    for invalid in ([], [0], [1, 1], [-1, 2]):
+        with pytest.raises(ValueError, match="trigger"):
+            compare(invalid)
