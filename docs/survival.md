@@ -158,3 +158,20 @@ The public controller now records its own previous executed action per episode a
 | water=True, detour=True | 20,480 | 722 | 658 | 8/10 |
 
 All decisions, resource readings and confirmed events matched. These local timings vary with host load.
+
+## Timing the first key redirect
+
+In the six no-water [key comparisons](#visible-key-priority), compare the first entry of `key_changes` with the first `opens` tick. Of the previously successful worlds lost with priority, 6/7 larger and 17/18 familiar had their first redirect before opening a door. So did 48/75 larger and 67/130 familiar gains.
+
+To repeat the delayed ablation, set an episode flag in `Progress.observe` when the previous executed slot is 6. Until that flag is set, return the original slot from `toward_key`. Keep all other settings and seeds unchanged. Counts below are escapes.
+
+| Actor | Layouts | Baseline | Immediate | Delayed | Delayed gains / losses vs baseline |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 7 | Larger | 77 | 111 | 90 | 14 / 1 |
+| 7 | Familiar | 928 | 979 | 962 | 35 / 1 |
+| 17 | Larger | 29 | 50 | 44 | 15 / 0 |
+| 17 | Familiar | 928 | 959 | 949 | 21 / 0 |
+| 27 | Larger | 35 | 48 | 40 | 5 / 0 |
+| 27 | Familiar | 915 | 945 | 938 | 24 / 1 |
+
+Across 4,608 actor and world pairs, delaying lost only three previous successes versus 25 for immediate priority. It also reduced total escapes from 3,092 to 3,023. Retain immediate priority as an option. These paired runs reuse the same validation worlds across actors.
