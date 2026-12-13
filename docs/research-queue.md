@@ -6,10 +6,10 @@
 
 ## Next experiments
 
-1. Batch the GRU during adaptive search. [Stage measurements](recurrent-physics.md#native-batch-stepping-and-stage-timings) put 3.62 of 5.03 seconds in inference. Require action and search depth parity.
+1. [Batched adaptive comparisons](latent-dynamics.md#batched-comparison) now match the scalar trace and run 5.25× faster on the seed 7 validation set. Next, isolate the effect of search from the visit history using a visits-only control and paired failure analysis.
 2. Compare serial and parallel stepping across lane counts and CPU sizes. Native batching reduced median elapsed time by 18% against the prior 32-lane evaluator on one host.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
-4. Compare episode-local persistent spatial memory with visit counts alone. Check memory resets, odometry errors, and whether search helps beyond memory.
+4. Extend episode-local memory to remember blocked paths and key locations. Check resets and odometry errors on unseen layouts.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Build reproducible unseen layout families with solvability checks. Separate training layouts from held-out generators.
 7. Train a navigation curriculum across terrain difficulty and key chains. Compare against uniform sampling at equal simulator steps.

@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
@@ -288,6 +289,21 @@ def choose(
     return int(candidates[values.argmax()]) if used else int(scores.argmax().item())
 
 
+@dataclass
+class SearchMemory:
+    position: tuple[int, int] = (0, 0)
+    visits: Counter[tuple[int, int]] = field(default_factory=lambda: Counter({(0, 0): 1}))
+    depths: Counter[int] = field(default_factory=Counter)
+    stalled: int = 0
+    changes: int = 0
+
+    def observe(self, features: np.ndarray, previous: int) -> None:
+        dx, dy = features[-MOTION + 8 : -MOTION + 12] @ MOVES[:4]
+        self.position = self.position[0] + int(dx), self.position[1] + int(dy)
+        self.stalled = 0 if self.position not in self.visits or previous in (6, 7) else self.stalled + 1
+        self.visits[self.position] += 1
+
+
 def rollout(
     actor: Any,
     model: Any,
@@ -298,15 +314,15 @@ def rollout(
     min_confidence: float = 0.0,
     *,
     timings: Counter[str] | None = None,
+    trace: bool = False,
 ) -> dict[str, Any]:
     """Use odometry from public crossings. Replan only after exploration stalls."""
     torch = _torch()
     batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
     previous = hidden = None
-    pos = (0, 0)
-    visits: Counter[tuple[int, int]] = Counter({pos: 1})
-    depths: Counter[int] = Counter()
-    ticks = reward = stalled = searches = changes = 0
+    memory = SearchMemory()
+    actions = []
+    ticks = reward = 0
     with torch.inference_mode():
         while True:
             if timings is not None:
@@ -315,25 +331,23 @@ def rollout(
             slot = int(scores.argmax().item())
             if timings is not None:
                 timings["inference"] += perf_counter_ns() - then
-            if model is not None and stalled >= patience and slot not in (6, 7):
+            if model is not None and memory.stalled >= patience and slot not in (6, 7):
                 if timings is not None:
                     then = perf_counter_ns()
-                selected = choose(actor, model, state, scores, visits, pos, horizon, min_confidence, depths)
+                selected = choose(actor, model, state, scores, memory.visits, memory.position, horizon, min_confidence, memory.depths)
                 if timings is not None:
                     timings["planning"] += perf_counter_ns() - then
-                changes += int(selected != slot)
-                searches += 1
+                memory.changes += int(selected != slot)
                 slot = selected
             if timings is not None:
                 then = perf_counter_ns()
             batch = Batch.unpack(env.step(np.array([slot], dtype=np.int64)), DIM)
             if timings is not None:
                 timings["simulation"] += perf_counter_ns() - then
-            bits = batch.features[0, -MOTION + 8 : -MOTION + 12]
-            dx, dy = bits @ MOVES[:4]
-            pos = pos[0] + int(dx), pos[1] + int(dy)
-            stalled = 0 if pos not in visits or slot in (6, 7) else stalled + 1
-            visits[pos] += 1
+            if model is not None:
+                memory.observe(batch.features[0], slot)
+            if trace:
+                actions.append(slot)
             ticks += 1
             previous = slot
             reward += int(batch.rewards[0])
@@ -342,9 +356,10 @@ def rollout(
                     seed=seed,
                     ticks=ticks,
                     reward=reward,
-                    searches=searches,
-                    changes=changes,
-                    depths=dict(depths),
+                    searches=sum(memory.depths.values()),
+                    changes=memory.changes,
+                    depths=dict(memory.depths),
+                    **({"trace": actions} if trace else {}),
                     outcome=env.terminal_reasons()[0],
                 )
 
@@ -435,6 +450,45 @@ def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def batch_rollout(
+    actor: Any,
+    model: Any,
+    level: str,
+    count: int,
+    partition: str,
+    offset: int,
+    lanes: int,
+    horizon: int,
+    patience: int,
+    min_confidence: float,
+    *,
+    trace: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep odometry and search history keyed by episode, independent of simulator lane reuse."""
+    memories = [SearchMemory() for _ in range(count)]
+
+    def control(index: int, x: np.ndarray, hidden: Any, scores: Any, slot: int, previous: int) -> int:
+        memory = memories[index]
+        features = x[:DIM]
+        if previous >= 0:
+            memory.observe(features, previous)
+        if memory.stalled < patience or slot in (6, 7):
+            return slot
+        state = np.concatenate((hidden.numpy(), features[:3], features[-MOTION:], x[DIM : DIM + ACTIONS]))
+        selected = choose(actor, model, state, scores, memory.visits, memory.position, horizon, min_confidence, memory.depths)
+        memory.changes += int(selected != slot)
+        return selected
+
+    report = rp.evaluate(
+        actor, level, count, partition, lanes=lanes, offset=offset, trace=trace, controller=control if model is not None else None
+    )
+    episodes: list[dict[str, Any]] = report["episodes"]
+    for row, memory in zip(episodes, memories, strict=True):
+        del row["repeats"]
+        row.update(searches=sum(memory.depths.values()), changes=memory.changes, depths=dict(memory.depths))
+    return episodes
+
+
 def compare(
     actor: Any,
     model: Any,
@@ -445,7 +499,10 @@ def compare(
     horizon: int = 4,
     patience: int = 12,
     min_confidence: float = 0.0,
+    lanes: int = 1,
 ) -> dict[str, Any]:
+    if not 1 <= lanes <= 256:
+        raise ValueError("select 1..256 lanes")
     if partition not in ("validation", "test") or count < 1 or offset < 0 or offset + count > 1000:
         raise ValueError("select a seed range inside one 1000-world evaluation partition")
     if not 1 <= horizon <= 8 or patience < 1:
@@ -456,12 +513,19 @@ def compare(
     pairs = []
     levels = {}
     for level in LEVELS:
-        env = environment(level)
         subset = []
-        for seed in range(start, start + count):
-            a = rollout(actor, None, env, seed, horizon, patience)
-            b = rollout(actor, model, env, seed, horizon, patience, min_confidence)
-            subset.append(dict(level=level, greedy=a, lookahead=b))
+        if lanes == 1:
+            env = environment(level)
+            for seed in range(start, start + count):
+                a = rollout(actor, None, env, seed, horizon, patience)
+                b = rollout(actor, model, env, seed, horizon, patience, min_confidence)
+                subset.append(dict(level=level, greedy=a, lookahead=b))
+        else:
+            greedy, planned = [
+                batch_rollout(actor, policy, level, count, partition, offset, lanes, horizon, patience, min_confidence)
+                for policy in (None, model)
+            ]
+            subset = [dict(level=level, greedy=a, lookahead=b) for a, b in zip(greedy, planned, strict=True)]
         levels[level] = summarize(subset)
         pairs.extend(subset)
     return dict(
@@ -493,6 +557,7 @@ def main() -> None:
             sub.add_argument("--count", type=int, default=16 if name == "forecast" else 64)
             sub.add_argument("--horizon", type=int, choices=range(1, 9), default=4)
             if name == "compare":
+                sub.add_argument("--lanes", type=int, default=1)
                 sub.add_argument("--min-confidence", type=float, default=0.0)
                 sub.add_argument("--patience", type=int, default=12)
                 sub.add_argument("--offset", type=int, default=0)
