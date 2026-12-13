@@ -1,4 +1,4 @@
-"""Compare frozen-policy survival under a refill or on-path water collection."""
+"""Compare frozen-policy survival with resource and navigation interventions."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ class Progress:
     loops: int = 0
     water_attempts: int = 0
     decisions: int = 0
+    key_changes: list[int] = field(default_factory=list)
     detours: list[int] = field(default_factory=list)
     idle: int = 0
     longest_idle: int = 0
@@ -61,6 +62,24 @@ def toward_water(memory: Progress, x: Any, slot: int, observation: Callable[[], 
     """Spend at most three movement overrides on a visible neighboring flask."""
     if memory.water_attempts or len(memory.detours) >= 3 or slot in (6, 7, 8):
         return slot
+    selected = adjacent_item(x, slot, observation, lambda name: name == "water")
+    if selected != slot:
+        memory.detours.append(memory.decisions)
+    return selected
+
+
+def toward_key(memory: Progress, x: Any, slot: int, observation: Callable[[], str]) -> int:
+    """Prioritize a visible key without replacing an existing interaction."""
+    if len(memory.key_changes) >= 12 or slot in (6, 7, 8):
+        return slot
+    # The native key-action mask admits only keys in slot 7.
+    selected = 7 if x[rp.DIM + 7] else adjacent_item(x, slot, observation, lambda name: name.endswith("_key"))
+    if selected != slot:
+        memory.key_changes.append(memory.decisions)
+    return selected
+
+
+def adjacent_item(x: Any, slot: int, observation: Callable[[], str], matches: Callable[[str], bool]) -> int:
     # Item channel of the 7x7 public grid, centered at (3, 3).
     center = 10 + 3 * 49 + 24
     cells = None
@@ -71,8 +90,7 @@ def toward_water(memory: Progress, x: Any, slot: int, observation: Callable[[], 
             cells = json.loads(observation())["visible_cells"]
         for cell in cells:
             pos = cell["relative_position"]
-            if (pos["x"], pos["y"]) == (dx, dy) and any(e["type"] == "item" and e["id"] == "water" for e in cell["entities"]):
-                memory.detours.append(memory.decisions)
+            if (pos["x"], pos["y"]) == (dx, dy) and any(e["type"] == "item" and matches(e["id"]) for e in cell["entities"]):
                 return direction
     return slot
 
@@ -87,6 +105,7 @@ def run_arm(
     water: bool = False,
     drink_at: int | None = 80,
     detour: bool = False,
+    keys: bool = False,
 ) -> list[dict[str, Any]]:
     progress = [Progress() for _ in range(count)]
 
@@ -102,7 +121,8 @@ def run_arm(
         return slot
 
     def redirect(i: int, x: Any, slot: int, observation: Callable[[], str]) -> int:
-        return toward_water(progress[i], x, slot, observation)
+        redirect_to = toward_key if keys else toward_water
+        return redirect_to(progress[i], x, slot, observation)
 
     result = rp.evaluate(
         actor,
@@ -115,10 +135,12 @@ def run_arm(
         survival_refill=amount,
         water_actions=water,
         controller=record,
-        public_override=redirect if detour else None,
+        public_override=redirect if detour or keys else None,
     )
     rows: list[dict[str, Any]] = result["episodes"]
     for row, memory in zip(rows, progress, strict=True):
+        if keys:
+            row["key_changes"] = memory.key_changes
         if detour:
             row["detour_ticks"] = memory.detours
         if water:
@@ -132,6 +154,7 @@ def run_arm(
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     deaths = [row for row in rows if row["outcome"] == "dead"]
     return dict(
+        key_redirected=sum(bool(r.get("key_changes")) for r in rows),
         redirected=sum(bool(r.get("detour_ticks")) for r in rows),
         drank_water=sum(bool(r.get("drinks")) for r in rows),
         episodes_with_loops=sum(r["loops"] > 0 for r in rows),
@@ -143,6 +166,20 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         median_first_open=median(first) if (first := [row["opens"][0] for row in rows if row["opens"]]) else None,
         reached_tick_100=sum(row["ticks"] >= 100 for row in rows),
         survived_past_149=sum(row["ticks"] > 149 for row in rows),
+    )
+
+
+def milestone(pairs: list[dict[str, Any]], event: str, index: int) -> dict[str, Any]:
+    """Measure timing only where both arms reached the same milestone."""
+    times = [(p["baseline"][event], p["extended"][event]) for p in pairs]
+    matched = [(a[index], b[index]) for a, b in times if len(a) > index and len(b) > index]
+    return dict(
+        baseline_reached=sum(len(a) > index for a, _ in times),
+        extended_reached=sum(len(b) > index for _, b in times),
+        matched=len(matched),
+        earlier=sum(b < a for a, b in matched),
+        later=sum(b > a for a, b in matched),
+        median_tick_delta=median(b - a for a, b in matched) if matched else None,
     )
 
 
@@ -158,7 +195,10 @@ def compare(
     drink_at: int | None = None,
     pickup_only: bool = False,
     detour: bool = False,
+    keys: bool = False,
 ) -> dict[str, Any]:
+    if keys and (detour or refill is not None):
+        raise ValueError("key priority cannot be combined with water detours or a free refill")
     if detour and not water:
         raise ValueError("detours require --water")
     if drink_at is not None or pickup_only:
@@ -170,7 +210,7 @@ def compare(
         drink_at = 80
     if water and refill is not None:
         raise ValueError("choose either water actions or a free refill")
-    if refill is None and not water:
+    if refill is None and not water and not keys:
         refill = 50
     if refill is not None and not 1 <= refill <= 99:
         raise ValueError("use a refill of 1..99 units")
@@ -178,19 +218,20 @@ def compare(
     levels = {}
     for level in HOLDOUTS if holdout else LEVELS:
         arms = [
-            run_arm(actor, level, count, offset, lanes, 0, water=detour, drink_at=drink_at),
-            run_arm(actor, level, count, offset, lanes, refill or 0, water=water, drink_at=drink_at, detour=detour),
+            run_arm(actor, level, count, offset, lanes, 0, water=detour or (keys and water), drink_at=drink_at),
+            run_arm(actor, level, count, offset, lanes, refill or 0, water=water, drink_at=drink_at, detour=detour, keys=keys),
         ]
         subset = []
         for baseline, extended in zip(*arms, strict=True):
             # Check the shared decisions before the first intervention. Catch any
             # pre-treatment divergence instead of silently treating it as an effect.
             a, b = baseline.pop("trace"), extended.pop("trace")
-            if water:
-                interventions = extended["detour_ticks" if detour else "water_ticks"]
+            if water or keys:
+                field_name = "key_changes" if keys else "detour_ticks" if detour else "water_ticks"
+                interventions = extended[field_name]
                 first = interventions[0] - 1 if interventions else len(b)
                 if a[:first] != b[:first] or (not interventions and a != b):
-                    raise ValueError(f"pre-water divergence at {level} seed {baseline['seed']}")
+                    raise ValueError(f"pre-intervention divergence at {level} seed {baseline['seed']}")
             elif a[:100] != b[:100] or (min(len(a), len(b)) < 100 and baseline != extended):
                 raise ValueError(f"pre-refill divergence at {level} seed {baseline['seed']}")
             subset.append(dict(level=level, baseline=baseline, extended=extended))
@@ -201,13 +242,15 @@ def compare(
         offset=offset,
         lanes=lanes,
         refill=refill,
-        refill_tick=None if water else 100,
+        refill_tick=100 if refill is not None else None,
+        keys=keys,
         water_actions=water,
         drink_at=drink_at,
         pickup_only=pickup_only,
         detour=detour,
         levels=levels,
         summary=rp.paired_summary(pairs, "baseline", "extended"),
+        milestones=dict(first_key=milestone(pairs, "pickups", 0), second_door=milestone(pairs, "opens", 1)),
         baseline=summarize([p["baseline"] for p in pairs]),
         extended=summarize([p["extended"] for p in pairs]),
         pairs=pairs,
@@ -228,6 +271,7 @@ def main() -> None:
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--drink-at", type=int, help="with --water, drink at or below this hydration (0..80)")
     timing.add_argument("--pickup-only", action="store_true", help="with --water, collect the flask without drinking")
+    parser.add_argument("--keys", action="store_true", help="prioritize adjacent visible keys, keeping any on-path water rule in both arms")
     parser.add_argument("--holdout", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("path")

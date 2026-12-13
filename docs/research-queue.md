@@ -6,7 +6,7 @@
 
 ## Next experiments
 
-1. [Resource sensitivity](survival.md) identified a strong hydration constraint. Test earlier key discovery under unchanged rules and report second-door timing and escape counts.
+1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Separate adjacent movement from pickup and examine losses before testing a frozen rule.
 2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. Repeat with learned policy traces, pinned CPUs and multiple host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.

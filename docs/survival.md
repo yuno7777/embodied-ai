@@ -102,3 +102,33 @@ Each extended row lists one-based `detour_ticks`. Before the first override, bot
 Each training seed gained eight escapes on larger layouts. The familiar layouts lost seven to thirteen escapes per seed. These are repeated validation worlds. Keep detours experimental and test whether the time remaining and confirmed door progress can predict when a detour is worthwhile.
 
 Grouping by the number of confirmed openings before the first redirection exposed a risk. After two openings, larger worlds gained 13 escapes and lost zero across the three actors, while familiar worlds gained two and lost 17. This grouping uses the original comparisons and does not simulate a policy that delays its first redirect. Door count alone may miss differences in path length. Use public crossings and hydration to estimate remaining travel cost, then validate prospectively.
+
+## Visible key priority
+
+```sh
+embodied survival actor.pt --keys --offset 640 --count 256 --holdout
+embodied survival actor.pt --keys --water --offset 640 --count 256 --holdout
+```
+
+Omit `--holdout` for familiar layouts. Repeat with the uniform actors from [matched curriculum training](recurrent-curriculum.md), seeds 7, 17 and 27. Both arms run on the same validation worlds (8640–8895). The optional controller uses up to 12 action changes to pick up keys underfoot or move toward adjacent visible keys. It checks the legal movement mask and public item ID and preserves open, pickup and drink actions. It does not see hidden keys or change the training data. With `--water`, both arms collect water on their path. No arm receives free resources.
+
+The first pair of columns after the layout describes the training seed and whether both arms use water. Changes are paired escape counts and intervals are in percentage points.
+
+| Layout | Seed | Water | Baseline | Keys | Gained | Lost | 95% interval |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| Larger | 7 | Off | 77/512 | 111 | 37 | 3 | +4.30 to +9.18 |
+| Larger | 17 | Off | 29/512 | 50 | 23 | 2 | +2.15 to +6.06 |
+| Larger | 27 | Off | 35/512 | 48 | 15 | 2 | +1.17 to +4.10 |
+| Larger | 7 | On | 137/512 | 182 | 50 | 5 | +5.86 to +11.91 |
+| Larger | 17 | On | 71/512 | 110 | 48 | 9 | +4.69 to +10.55 |
+| Larger | 27 | On | 74/512 | 98 | 31 | 7 | +2.54 to +7.03 |
+| Familiar | 7 | Off | 928/1024 | 979 | 54 | 3 | +3.42 to +6.64 |
+| Familiar | 17 | Off | 928/1024 | 959 | 39 | 8 | +1.56 to +4.59 |
+| Familiar | 27 | Off | 915/1024 | 945 | 37 | 7 | +1.56 to +4.30 |
+| Familiar | 7 | On | 951/1024 | 993 | 46 | 4 | +2.64 to +5.76 |
+| Familiar | 17 | On | 945/1024 | 982 | 43 | 6 | +2.05 to +5.18 |
+| Familiar | 27 | On | 928/1024 | 971 | 44 | 1 | +2.83 to +5.66 |
+
+On larger worlds without water, the second door opened in 487→508, 465→504 and 443→485 episodes respectively. Among episodes reaching it in both arms, 98/487, 126/464 and 109/436 got there earlier, while 23, 40 and 37 got there later. The median paired change was zero in all three comparisons. The first pickup was earlier in 94, 151 and 161 matched episodes and later in none. The report counts confirmed events, excludes flask pickups and excludes unmatched milestones from timing comparisons.
+
+Keep the controller optional. These validation layouts have been used repeatedly and the intervention sometimes loses a previously successful episode. Separate the effect of stepping toward a key from picking it up before testing a frozen controller.
