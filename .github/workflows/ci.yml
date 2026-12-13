@@ -122,7 +122,7 @@ jobs:
           embodied doctor --require native --require ml --json
           embodied throughput --native-only --envs 1 8 --ticks 4 --repeats 1
           embodied tune dqn --physics --device cpu --envs 8 --steps 128 --batches 16 32 --repeats 1
-          python -m pytest -q tests/test_native_rollouts.py tests/test_train_native.py tests/test_navigation.py tests/test_motion.py tests/test_imitation.py tests/test_recurrent_physics.py
+          python -m pytest -q tests/test_native_rollouts.py tests/test_train_native.py tests/test_navigation.py tests/test_motion.py tests/test_imitation.py tests/test_recurrent_physics.py tests/test_latent_dynamics.py
       - name: Exercise offline arena replay in Chrome
         if: runner.os == 'Linux'
         run: |
