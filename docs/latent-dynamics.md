@@ -169,3 +169,24 @@ Across 256 familiar validation worlds the first search triggered in 56 episodes,
 | 27 | 4 | 6 | 0 | 1 | 241 |
 
 Every rescue was on seed 8357 in vault or cycling. All three four-step models rejected the first predicted step on seed 8333 in those two layouts. Some one-step models searched there and still failed. This small set does not support lowering the confidence threshold. Test later triggers and different seeds before tuning the controller.
+
+### Comparing later triggers
+
+```sh
+embodied search-replay actor.pt world-7-4.pt --offset 448 --count 128 --triggers 1 2 4 8
+```
+
+Triggers count eligible decisions on the original greedy route, starting at one. Each comparison allows only one changed action. A separate simulator replays alternatives, so an earlier result cannot change the observations or recurrent state for a later comparison. A world that never reaches a requested trigger keeps its greedy result. Without the option, the command retains the original first-decision output.
+
+On validation seeds 8448–8575, the greedy actor escaped 483 of 512 worlds. The seed 7 four-step model used patience 12, confidence 0.8 and a four-step search cap.
+
+| Trigger | Reached | Action changed | Recoverable failures | Rescued | Lost | Escapes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 97 | 11 | 7 | 1 | 2 | 482 |
+| 2 | 84 | 9 | 3 | 1 | 0 | 484 |
+| 4 | 74 | 13 | 7 | 1 | 1 | 483 |
+| 8 | 56 | 15 | 4 | 3 | 1 | 485 |
+
+The second and fourth triggers rescued the same world. Two of the eighth trigger's three rescues came from the same seed across different layouts. This small difference does not justify changing when the live policy searches.
+
+All 2,048 episode records matched four independent replay runs, including every candidate outcome and completion tick. In a separate timing check, load the pair once and call `search_replay.compare` with `count=8, offset=448`. Compare four singleton trigger lists with one combined list. After a combined warmup, alternate order for four pairs with one CPU Torch thread, excluding checkpoint loading. Median elapsed time fell from 3.44 s to 1.21 s (2.85×) on this host. The combined run was faster in all four pairs.
