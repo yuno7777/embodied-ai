@@ -7,7 +7,7 @@
 ## Next experiments
 
 1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Movement alone reproduced the gains. Inspect the routes of previously successful episodes lost after redirection.
-2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. Repeat with learned policy traces, pinned CPUs and multiple host sizes before changing multi-worker dispatch.
+2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. [Survival tracking](survival.md#survival-performance-checks) now has paired trace and performance checks. Repeat on additional host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.

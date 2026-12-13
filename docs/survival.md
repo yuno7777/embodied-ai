@@ -136,3 +136,25 @@ Keep the controller optional. These validation layouts have been used repeatedly
 ### Movement versus pickup
 
 Repeat the six no-water comparisons with two restrictions on `toward_key`. For pickup only, return the original slot whenever `x[rp.DIM + 7]` is zero. For movement only, return it whenever the same mask entry is nonzero. Keep the 12-change cap and interactions unchanged. On validation seeds 8640–8895, pickup alone made zero changes in 4,608 actor-world pairs. Movement alone reproduced all reported episode outcomes, ticks and confirmed milestones of the combined controller. These actors already collected keys underfoot. This finding need not hold for other checkpoints.
+
+## Survival performance checks
+
+```sh
+embodied benchmark-recurrent uniform-7.pt --survival keys-water --count 32 --lanes 16 --device auto --repeats 5 --min-speedup 1.5
+```
+
+Select `standard`, `keys`, `water`, `keys-water` or `detour`. Each mode runs the chosen controller on both larger validation layouts beginning at seed 8000, without a free refill. The reference runs the same controller on one CPU lane. The benchmark checks full action traces and episode metrics before timing and on every repeat, alternating order. A difference causes a nonzero exit. Use a throughput threshold only on a stable runner. Stage profiling remains separate. Auto selected CPU here. CUDA inference still needs validation on hardware.
+
+With the uniform seed 7 actor, release extension, Linux, Python 3.12 and one PyTorch 2.9.1 CPU thread, the command above measured 4,445 vs 19,688 ticks/s (4.43×). The arms matched on all 10,159 decisions and 22 escapes across 64 worlds. This measures batching.
+
+### Cost of survival tracking
+
+The public controller now records its own previous executed action per episode and avoids slicing two unused tensors per decision. To isolate that change, compare `survival.run_arm` from c381fd4 with the current implementation using the same actor and extension. For each row pass `actor, "wide", 128, 640, 32, 0` followed by the options below. Warm both once, alternate order for ten pairs and verify exact equality of all returned rows after every call. These runs used CPU affinity 0–3, six Rayon workers and one Torch thread. Times include simulation, inference and tracking. They exclude loading the checkpoint.
+
+| Options | Decisions | Previous median (ms) | New median (ms) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Defaults | 18,841 | 675 | 600 | 10/10 |
+| water=True, keys=True | 20,033 | 777 | 652 | 9/10 |
+| water=True, detour=True | 20,480 | 722 | 658 | 8/10 |
+
+All decisions, resource readings and confirmed events matched. These local timings vary with host load.
