@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import Counter
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 import numpy as np
@@ -287,7 +288,17 @@ def choose(
     return int(candidates[values.argmax()]) if used else int(scores.argmax().item())
 
 
-def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience: int, min_confidence: float = 0.0) -> dict[str, Any]:
+def rollout(
+    actor: Any,
+    model: Any,
+    env: Any,
+    seed: int,
+    horizon: int,
+    patience: int,
+    min_confidence: float = 0.0,
+    *,
+    timings: Counter[str] | None = None,
+) -> dict[str, Any]:
     """Use odometry from public crossings. Replan only after exploration stalls."""
     torch = _torch()
     batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
@@ -298,14 +309,26 @@ def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience:
     ticks = reward = stalled = searches = changes = 0
     with torch.inference_mode():
         while True:
+            if timings is not None:
+                then = perf_counter_ns()
             scores, hidden, state = advance(actor, batch, previous, hidden)
             slot = int(scores.argmax().item())
+            if timings is not None:
+                timings["inference"] += perf_counter_ns() - then
             if model is not None and stalled >= patience and slot not in (6, 7):
+                if timings is not None:
+                    then = perf_counter_ns()
                 selected = choose(actor, model, state, scores, visits, pos, horizon, min_confidence, depths)
+                if timings is not None:
+                    timings["planning"] += perf_counter_ns() - then
                 changes += int(selected != slot)
                 searches += 1
                 slot = selected
+            if timings is not None:
+                then = perf_counter_ns()
             batch = Batch.unpack(env.step(np.array([slot], dtype=np.int64)), DIM)
+            if timings is not None:
+                timings["simulation"] += perf_counter_ns() - then
             bits = batch.features[0, -MOTION + 8 : -MOTION + 12]
             dx, dy = bits @ MOVES[:4]
             pos = pos[0] + int(dx), pos[1] + int(dy)

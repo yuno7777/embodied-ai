@@ -6,9 +6,9 @@
 
 ## Next experiments
 
-1. Profile peak memory and per-stage costs for [batched GRU evaluation](recurrent-physics.md#parallel-policy-evaluation). The CPU benchmark reached 6.12× scalar throughput with matching actions.
-2. Extend the existing end-to-end regression benchmark to separate simulation, inference and planning cost.
-3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity. Investigate native batched stepping.
+1. Batch the GRU during adaptive search. [Stage measurements](recurrent-physics.md#native-batch-stepping-and-stage-timings) put 3.62 of 5.03 seconds in inference. Require action and search depth parity.
+2. Compare serial and parallel stepping across lane counts and CPU sizes. Native batching reduced median elapsed time by 18% against the prior 32-lane evaluator on one host.
+3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Compare episode-local persistent spatial memory with visit counts alone. Check memory resets, odometry errors, and whether search helps beyond memory.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Build reproducible unseen layout families with solvability checks. Separate training layouts from held-out generators.

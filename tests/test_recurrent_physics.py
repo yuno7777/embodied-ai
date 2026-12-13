@@ -121,3 +121,49 @@ def test_cuda_inference_keeps_deterministic_wait_traces():
         model["policy"].bias[5] = 1
     expected = rp.evaluate(model, "default", 3, trace=True)
     assert rp.evaluate(model, "default", 3, lanes=2, device="cuda", trace=True) == expected
+
+
+def test_native_batch_compaction_preserves_survivor_and_rejects_empty():
+    env = rp.environment("cycling", lanes=2)
+    with pytest.raises(ValueError, match="live lane"):
+        env.discard_finished()
+    env.reset([0, 1], [(8000, []), (8001, [])])
+    wait = np.array([5, 5], dtype=np.int64)
+    while True:
+        rows = env.step(wait, parallel=False)
+        if rows[:, -2:].any():
+            break
+    done = np.flatnonzero(rows[:, -2:].any(axis=1)).tolist()
+    # Always leave one lane live, even if both terminated together.
+    if done == [1]:
+        survivor = 0
+    else:
+        survivor = 1
+    env.reset([survivor], [(8011, [])])
+    before = env.public_observation(survivor)
+    env.discard_finished()
+    assert env.public_observation(0) == before
+    assert env.step(wait[:1]).shape[0] == 1
+    with pytest.raises(ValueError):
+        env.reset([1], [(8000, [])])
+
+
+def test_stage_profile_separates_search_and_inference(tmp_path, monkeypatch):
+    from embodied_ai import benchmark_recurrent as bench
+    from embodied_ai import latent_dynamics as ld
+
+    path = tmp_path / "actor.pt"
+    world = tmp_path / "world.pt"
+    torch.save(dict(format=rp.FORMAT, model=rp.build().state_dict()), path)
+    torch.save(dict(format=ld.FORMAT, actor_sha256=ld.digest(path), model=ld.build().state_dict()), world)
+    monkeypatch.setattr(rp, "LEVELS", ("default",))
+    profile = bench.profile(path, 2, 2, "cpu", world)
+    for mode in ("batched", "adaptive_cpu"):
+        row = profile[mode]
+        assert row["ticks"] > 0
+        assert row["stage_seconds"]["simulation"] > 0
+        assert row["stage_seconds"]["inference"] > 0
+        assert row["other_seconds"] >= 0
+        assert sum(row["stage_seconds"].values()) + row["other_seconds"] == pytest.approx(row["total_seconds"])
+    assert "planning" not in profile["batched"]["stage_seconds"]
+    assert profile["adaptive_cpu"]["stage_seconds"]["planning"] >= 0

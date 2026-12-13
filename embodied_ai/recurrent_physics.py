@@ -6,6 +6,7 @@ import argparse
 import json
 from collections import Counter
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 import numpy as np
@@ -114,6 +115,7 @@ def evaluate(
     lanes: int = 1,
     device: str = "cpu",
     trace: bool = False,
+    timings: Counter[str] | None = None,
 ) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000:
         raise ValueError("select 1..1000 validation or test worlds")
@@ -126,7 +128,9 @@ def evaluate(
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable, use auto or cpu")
     lanes = min(lanes, count)
-    envs = [environment(level) for _ in range(lanes)]
+    env = environment(level, lanes=lanes)
+    if lanes > 1 and not hasattr(env, "discard_finished"):
+        raise RuntimeError("rebuild sim_py with python bootstrap.py --native for batched evaluation")
     model = model.to(device).eval()
     actions: Counter[int] = Counter()
     episodes: list[dict[str, Any]] = [dict(seed=seed, ticks=0, repeats=0, reward=0) for seed in range(start, start + count)]
@@ -135,48 +139,67 @@ def evaluate(
     x = np.zeros((lanes, WIDTH), dtype=np.float32)
     previous = [-1] * lanes
 
-    def reset(i: int) -> None:
-        seed = episodes[active[i]]["seed"]
-        x[i] = inputs(Batch.unpack(envs[i].reset([0], [(seed, [])]), DIM), None)
-        previous[i] = -1
+    def reset(indices: list[int]) -> None:
+        states: list[tuple[int, list[int]]] = [(start + active[i], []) for i in indices]
+        rows = env.reset(indices, states)
+        x[indices, : DIM + ACTIONS] = rows[:, : DIM + ACTIONS]
+        x[indices, DIM + ACTIONS :] = 0
+        for i in indices:
+            previous[i] = -1
 
     with torch.inference_mode():
-        for i in range(lanes):
-            reset(i)
+        reset(list(range(lanes)))
         hidden = None
         while active:
-            scores, hidden = forward(model, torch.from_numpy(x[: len(active), None]).to(device), None if reset_memory else hidden)
+            if timings is not None:
+                then = perf_counter_ns()
+            scores, hidden = forward(model, torch.from_numpy(x[:, None]).to(device), None if reset_memory else hidden)
             slots = scores.argmax(-1).flatten().cpu().numpy()
-            finished = []
+            if timings is not None:
+                now = perf_counter_ns()
+                timings["inference"] += now - then
+                then = now
+            rows = env.step(slots, parallel=len(active) > 64) if lanes > 1 else env.step(slots)
+            if timings is not None:
+                timings["simulation"] += perf_counter_ns() - then
+            x[:, : DIM + ACTIONS] = rows[:, : DIM + ACTIONS]
+            x[:, DIM + ACTIONS :] = 0
+            if len(active) == 1:
+                x[0, DIM + ACTIONS + slots[0]] = 1
+                done = [0] if rows[0, -2] or rows[0, -1] else []
+            else:
+                x[np.arange(len(active)), DIM + ACTIONS + slots] = 1
+                done = np.flatnonzero(rows[:, -2:].any(axis=1)).tolist()
             for i, episode_id in enumerate(active):
                 slot = int(slots[i])
                 row = episodes[episode_id]
-                batch = Batch.unpack(envs[i].step(slots[i : i + 1]), DIM)
                 row["ticks"] += 1
                 row["repeats"] += int(previous[i] == slot)
-                row["reward"] += int(batch.rewards[0])
+                row["reward"] += int(rows[i, -3])
                 if trace:
                     row.setdefault("trace", []).append(slot)
                 actions[slot] += 1
-                if batch.terminated[0] or batch.truncated[0]:
-                    row["outcome"] = envs[i].terminal_reasons()[0]
-                    if pending < count:
-                        active[i] = pending
-                        pending += 1
-                        reset(i)
-                        hidden[:, i].zero_()
-                    else:
-                        finished.append(i)
-                else:
-                    previous[i] = slot
-                    x[i] = inputs(batch, slot)
-            # Compact only when draining. Keep each survivor's simulator and GRU state aligned.
-            if finished:
+                previous[i] = slot
+            if not done:
+                continue
+            reasons = env.terminal_reasons()
+            for i in done:
+                episodes[active[i]]["outcome"] = reasons[i]
+            refill = done[: count - pending]
+            if refill:
+                for i in refill:
+                    active[i] = pending
+                    pending += 1
+                reset(refill)
+                hidden[:, refill] = 0
+            # Drop completed lanes only after new seeds have taken their places.
+            if len(done) > len(refill):
+                finished = set(done[len(refill) :])
                 keep = [i for i in range(len(active)) if i not in finished]
                 if not keep:
                     break
+                env.discard_finished()
                 active = [active[i] for i in keep]
-                envs = [envs[i] for i in keep]
                 previous = [previous[i] for i in keep]
                 x = x[keep]
                 hidden = hidden[:, keep].contiguous()
