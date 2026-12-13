@@ -32,6 +32,7 @@ class Progress:
     previous: int = -1
     decisions: int = 0
     key_changes: list[int] = field(default_factory=list)
+    first_redirect: dict[str, str] | None = None
     detours: list[int] = field(default_factory=list)
     idle: int = 0
     longest_idle: int = 0
@@ -69,6 +70,17 @@ def toward_water(memory: Progress, x: Any, slot: int, observation: Callable[[], 
     return selected
 
 
+def redirect_context(x: Any, slot: int, selected: int) -> dict[str, str]:
+    """Compare a key override with the policy proposal and current velocity."""
+    if selected == 7:
+        return dict(change="pickup", momentum="na")
+    dx, dy = DELTAS[selected]
+    change = "start" if slot >= 4 else "reverse" if DELTAS[slot] == (-dx, -dy) else "turn"
+    motion = x[rp.DIM - len(MOTION_FEATURES) : rp.DIM]
+    dot = dx * motion[MOTION_FEATURES.index("velocity_x")] + dy * motion[MOTION_FEATURES.index("velocity_y")]
+    return dict(change=change, momentum="with" if dot > 0 else "against" if dot < 0 else "zero")
+
+
 def toward_key(memory: Progress, x: Any, slot: int, observation: Callable[[], str]) -> int:
     """Prioritize a visible key without replacing an existing interaction."""
     if len(memory.key_changes) >= 12 or slot in (6, 7, 8):
@@ -76,6 +88,8 @@ def toward_key(memory: Progress, x: Any, slot: int, observation: Callable[[], st
     # The native key-action mask admits only keys in slot 7.
     selected = 7 if x[rp.DIM + 7] else adjacent_item(x, slot, observation, lambda name: name.endswith("_key"))
     if selected != slot:
+        if not memory.key_changes:
+            memory.first_redirect = redirect_context(x, slot, selected)
         memory.key_changes.append(memory.decisions)
     return selected
 
@@ -145,6 +159,7 @@ def run_arm(
     for row, memory in zip(rows, progress, strict=True):
         if keys:
             row["key_changes"] = memory.key_changes
+            row["first_redirect"] = memory.first_redirect
         if detour:
             row["detour_ticks"] = memory.detours
         if water:
@@ -185,6 +200,27 @@ def milestone(pairs: list[dict[str, Any]], event: str, index: int) -> dict[str, 
         later=sum(b > a for a, b in matched),
         median_tick_delta=median(b - a for a, b in matched) if matched else None,
     )
+
+
+def redirect_summary(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Count each redirected pair once, even when later overrides differ."""
+    groups: dict[tuple[bool, str, str], Counter[str]] = {}
+    for pair in pairs:
+        row = pair["extended"]
+        context = row["first_redirect"]
+        if context is None:
+            continue
+        early = not row["opens"] or row["key_changes"][0] < row["opens"][0]
+        group = groups.setdefault((early, context["change"], context["momentum"]), Counter())
+        group["episodes"] += 1
+        before = pair["baseline"]["outcome"] == "escaped"
+        after = row["outcome"] == "escaped"
+        group["gained"] += int(after and not before)
+        group["lost"] += int(before and not after)
+    return [
+        dict(before_first_open=early, change=change, momentum=momentum, **counts)
+        for (early, change, momentum), counts in sorted(groups.items())
+    ]
 
 
 def compare(
@@ -258,6 +294,7 @@ def compare(
         baseline=summarize([p["baseline"] for p in pairs]),
         extended=summarize([p["extended"] for p in pairs]),
         pairs=pairs,
+        **({"redirects": redirect_summary(pairs)} if keys else {}),
     )
 
 
