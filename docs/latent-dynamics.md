@@ -127,3 +127,45 @@ On 512 familiar validation worlds (8320–8447), the frozen greedy actor escaped
 | 27 | 482 → 481 | 215 → 107 | 129 → 70 | 4 / 5 | −1.37 to +0.98 |
 
 Changes count decisions where the search overrode the actor in its current state. The failure subset is defined by the original greedy outcome. The controller intervened less often after four-step training, with no clear escape improvement. Keep the default greedy policy. The shared worlds and repeated actor limit generalization. Check calibration specifically at stalled states before using a different search threshold.
+
+## Forecasts when exploration stalls
+
+```sh
+embodied dynamics forecast actor.pt world-7-4.pt --offset 320 --count 64 --horizon 4 --stall-patience 12
+```
+
+Repeat for all six checkpoints in the calibration table. With `--stall-patience`, collection follows the greedy actor without exploration noise. It reconstructs public odometry and visits separately for each episode. A start is eligible when the stall count has reached the selected patience and the chosen action is neither open nor pickup. This is the same test as the live search controller. The forecast retains the classification of the starting decision at every depth. Empty groups contain only a zero sample count. Without the flag the original mixed-action forecasts remain available.
+
+Validation seeds 8320–8383 across four layouts produced 22,828 decisions. Of those, 829 met the search condition and 804 had at least four remaining transitions. The other group had 21,256 four-step starts. The table reports fourth-step crossing accuracy and calibration error, and the action-mask Brier score for eligible starts.
+
+| Seed | Training horizon | Eligible accuracy | Other accuracy | Eligible ECE | Other ECE | Eligible mask Brier |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 1 | 71.8% | 80.3% | .212 | .145 | .068 |
+| 7 | 4 | 85.6% | 89.6% | .053 | .045 | .039 |
+| 17 | 1 | 70.5% | 79.5% | .229 | .156 | .062 |
+| 17 | 4 | 87.8% | 91.4% | .019 | .023 | .035 |
+| 27 | 1 | 72.0% | 80.9% | .219 | .152 | .061 |
+| 27 | 4 | 88.6% | 91.0% | .012 | .024 | .032 |
+
+The gap between eligible and other starts narrowed with multistep training. Forecasts use recorded actions, so these scores cannot establish how well the model ranks alternative actions. Adjacent starts overlap and the checkpoints share trajectories. Keep search settings unchanged and test candidate rankings against replayed simulator outcomes.
+
+### Replaying the first search decision
+
+```sh
+embodied search-replay actor.pt world-7-4.pt --offset 320 --count 64 --patience 12 --confidence 0.8 --horizon 4
+```
+
+This validation-only diagnostic selects an action before inspecting any replay outcome. At the first eligible decision, it replays the real prefix for each legal movement and the greedy action, checks that public features and masks match, clones the recurrent state, and follows the greedy policy after one forced choice. Later searches are disabled. A recoverable failure means at least one such alternative escaped. This estimates the opportunity at a single decision, not an upper bound for a controller that replans throughout an episode.
+
+Across 256 familiar validation worlds the first search triggered in 56 episodes, including all 14 greedy failures. Five were recoverable. All six models saw identical candidate outcomes. The greedy branches matched the separate evaluation on all 256 worlds.
+
+| Dynamics seed | Training horizon | Changed | Rescued | Lost | Escapes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 1 | 8 | 2 | 1 | 243 |
+| 7 | 4 | 10 | 2 | 1 | 243 |
+| 17 | 1 | 15 | 2 | 0 | 244 |
+| 17 | 4 | 7 | 2 | 1 | 243 |
+| 27 | 1 | 12 | 0 | 1 | 241 |
+| 27 | 4 | 6 | 0 | 1 | 241 |
+
+Every rescue was on seed 8357 in vault or cycling. All three four-step models rejected the first predicted step on seed 8333 in those two layouts. Some one-step models searched there and still failed. This small set does not support lowering the confidence threshold. Test later triggers and different seeds before tuning the controller.

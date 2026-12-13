@@ -16,6 +16,7 @@ COMMANDS = {
     "recurrent": "recurrent_physics",
     "benchmark-recurrent": "benchmark_recurrent",
     "dynamics": "latent_dynamics",
+    "search-replay": "search_replay",
     "survival": "survival",
     "planner-audit": "planner_audit",
     "spatial": "spatial_evaluation",

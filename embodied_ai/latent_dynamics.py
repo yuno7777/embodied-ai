@@ -55,14 +55,14 @@ def trajectory(actor: Any, env: Any, seed: int, epsilon: float) -> np.ndarray:
             state = successor
 
 
-def collect(actor: Any, start: int, count: int, *, validation: bool = False) -> list[np.ndarray]:
+def collect(actor: Any, start: int, count: int, *, validation: bool = False, greedy: bool = False) -> list[np.ndarray]:
     lo, hi = (8000, 9000) if validation else (0, 8000)
     if count < 1 or start < lo or start + count > hi:
         raise ValueError(f"select a positive number of seeds inside [{lo}, {hi})")
     envs = [environment(level) for level in LEVELS]
     actor.cpu().eval()
     return [
-        trajectory(actor, env, seed, (0.0, 0.1, 0.3, 0.6)[(seed + i) % 4])
+        trajectory(actor, env, seed, 0.0 if greedy else (0.0, 0.1, 0.3, 0.6)[(seed + i) % 4])
         for seed in range(start, start + count)
         for i, env in enumerate(envs)
     ]
@@ -239,7 +239,22 @@ def reliability(output: Any, truth: Any, target: Any, live: Any) -> dict[str, An
     )
 
 
-def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[str, Any]]:
+def stalled_starts(episodes: list[np.ndarray], patience: int) -> np.ndarray:
+    """Reconstruct search eligibility from public motion before the recorded action."""
+    if patience < 1:
+        raise ValueError("stall patience must be positive")
+    flags = []
+    for episode in episodes:
+        memory = SearchMemory()
+        for row in episode:
+            slot = int(row[STATE])
+            flags.append(memory.eligible(slot, patience))
+            # The successor ends with motion followed by the next action mask.
+            memory.observe(row[-MOTION - ACTIONS : -ACTIONS], slot)
+    return np.array(flags, dtype=bool)
+
+
+def forecast(model: Any, episodes: list[np.ndarray], horizon: int, *, stall_patience: int | None = None) -> list[dict[str, Any]]:
     """Replay recorded controls open-loop. Never cross an episode boundary."""
     if not 1 <= horizon <= 8:
         raise ValueError("use a horizon from 1 to 8")
@@ -247,6 +262,7 @@ def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[
     validate_trajectories(episodes)
     if not any(len(e) >= horizon for e in episodes):
         raise ValueError("no trajectory covers this horizon")
+    flags = torch.from_numpy(stalled_starts(episodes, stall_patience)) if stall_patience is not None else None
     # Keep all available starts. Remove each terminal row before continuing.
     rows = torch.from_numpy(np.concatenate(episodes))
     starts = rows[:, :STATE]
@@ -284,6 +300,18 @@ def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[
                     reliability=reliability(output, truth, target, y == 0),
                 )
             )
+            if flags is not None:
+                # Preserve the classification of the start, not the later target.
+                stalled = flags[indices - k]
+                for name, mask in (("stalled", stalled), ("other", ~stalled)):
+                    size = int(mask.sum().item())
+                    group: dict[str, Any] = dict(samples=size)
+                    if size:
+                        group.update(
+                            crossing_accuracy=(crossing(state[mask]) == truth[mask]).float().mean().item(),
+                            reliability=reliability(output[mask], truth[mask], target[mask], y[mask] == 0),
+                        )
+                    reports[-1][name] = group
     return reports
 
 
@@ -340,6 +368,9 @@ class SearchMemory:
     stalled: int = 0
     changes: int = 0
 
+    def eligible(self, slot: int, patience: int) -> bool:
+        return self.stalled >= patience and slot not in (6, 7)
+
     def observe(self, features: np.ndarray, previous: int) -> None:
         dx, dy = features[-MOTION + 8 : -MOTION + 12] @ MOVES[:4]
         self.position = self.position[0] + int(dx), self.position[1] + int(dy)
@@ -374,7 +405,7 @@ def rollout(
             slot = int(scores.argmax().item())
             if timings is not None:
                 timings["inference"] += perf_counter_ns() - then
-            if model is not None and memory.stalled >= patience and slot not in (6, 7):
+            if model is not None and memory.eligible(slot, patience):
                 if timings is not None:
                     then = perf_counter_ns()
                 selected = choose(actor, model, state, scores, memory.visits, memory.position, horizon, min_confidence, memory.depths)
@@ -490,7 +521,7 @@ def batch_rollout(
         features = x[:DIM]
         if previous >= 0:
             memory.observe(features, previous)
-        if memory.stalled < patience or slot in (6, 7):
+        if not memory.eligible(slot, patience):
             return slot
         state = np.concatenate((hidden.numpy(), features[:3], features[-MOTION:], x[DIM : DIM + ACTIONS]))
         selected = choose(actor, model, state, scores, memory.visits, memory.position, horizon, min_confidence, memory.depths)
@@ -574,6 +605,11 @@ def main() -> None:
         else:
             sub.add_argument("--count", type=int, default=16 if name == "forecast" else 64)
             sub.add_argument("--horizon", type=int, choices=range(1, 9), default=4)
+            if name == "forecast":
+                sub.add_argument(
+                    "--stall-patience", type=int, help="use greedy validation traces and split forecast starts by search eligibility"
+                )
+                sub.add_argument("--offset", type=int, default=0)
             if name == "compare":
                 sub.add_argument("--lanes", type=int, default=1)
                 sub.add_argument("--min-confidence", type=float, default=0.0)
@@ -590,8 +626,17 @@ def main() -> None:
             actor_path, path = args.pop("actor_path"), args.pop("path")
             actor, model = load(actor_path, path)
             if command == "forecast":
-                episodes = collect(actor, 8000, args["count"], validation=True)
-                result = dict(predictions=forecast(model, episodes, args["horizon"]))
+                patience = args["stall_patience"]
+                if patience is not None and patience < 1:
+                    raise ValueError("stall patience must be positive")
+                start = 8000 + args["offset"]
+                episodes = collect(actor, start, args["count"], validation=True, greedy=patience is not None)
+                result = dict(
+                    start=start,
+                    count=args["count"],
+                    stall_patience=patience,
+                    predictions=forecast(model, episodes, args["horizon"], stall_patience=patience),
+                )
             else:
                 result = compare(actor, model, **args)
             result.update(actor_sha256=digest(actor_path), model_sha256=digest(path))
