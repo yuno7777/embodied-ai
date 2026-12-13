@@ -1,0 +1,397 @@
+"""Action-conditioned dynamics and optional lookahead for a frozen physics GRU."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import recurrent_physics as rp
+from .imitation import DIM, LEVELS, environment
+from .native_rollouts import MOTION_FEATURES, Batch
+from .train_native import ACTIONS, _masked, _save, _torch
+
+FORMAT = "latent-physics-v1"
+HIDDEN = 96
+MOTION = len(MOTION_FEATURES)
+STATE = HIDDEN + 3 + MOTION + ACTIONS
+CROSS = HIDDEN + 3 + MOTION_FEATURES.index("north")
+MOVES = np.array([[0, -1], [0, 1], [1, 0], [-1, 0], [0, 0]])
+
+
+def advance(actor: Any, batch: Batch, previous: int | None, hidden: Any) -> tuple[Any, Any, np.ndarray]:
+    torch = _torch()
+    x = torch.from_numpy(rp.inputs(batch, previous)).view(1, 1, rp.WIDTH)
+    scores, hidden = rp.forward(actor, x, hidden)
+    state = np.concatenate((hidden[0, 0].numpy(), batch.features[0, :3], batch.features[0, -MOTION:], batch.masks[0]))
+    return scores, hidden, state
+
+
+def trajectory(actor: Any, env: Any, seed: int, epsilon: float) -> np.ndarray:
+    """Keep the real terminal successor. No reset is part of a trajectory."""
+    torch = _torch()
+    rng = np.random.default_rng(seed)
+    batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
+    rows = []
+    with torch.inference_mode():
+        scores, hidden, state = advance(actor, batch, None, None)
+        while True:
+            slot = int(scores.argmax().item())
+            if rng.random() < epsilon:
+                slot = int(rng.choice(np.flatnonzero(batch.masks[0])))
+            batch = Batch.unpack(env.step(np.array([slot], dtype=np.int64)), DIM)
+            scores, hidden, successor = advance(actor, batch, slot, hidden)
+            done = bool(batch.terminated[0] or batch.truncated[0])
+            rows.append(np.concatenate((state, [slot, batch.rewards[0], done], successor), dtype=np.float32))
+            if done:
+                return np.stack(rows)
+            state = successor
+
+
+def collect(actor: Any, start: int, count: int, *, validation: bool = False) -> list[np.ndarray]:
+    lo, hi = (8000, 9000) if validation else (0, 8000)
+    if count < 1 or start < lo or start + count > hi:
+        raise ValueError(f"select a positive number of seeds inside [{lo}, {hi})")
+    envs = [environment(level) for level in LEVELS]
+    actor.cpu().eval()
+    return [
+        trajectory(actor, env, seed, (0.0, 0.1, 0.3, 0.6)[(seed + i) % 4])
+        for seed in range(start, start + count)
+        for i, env in enumerate(envs)
+    ]
+
+
+def build() -> Any:
+    nn = _torch().nn
+    # Extra outputs represent no crossing, clipped reward and termination.
+    return nn.Sequential(nn.Linear(STATE + ACTIONS, 192), nn.SiLU(), nn.Linear(192, 192), nn.SiLU(), nn.Linear(192, STATE + 23))
+
+
+def raw(model: Any, state: Any, actions: Any) -> Any:
+    torch = _torch()
+    controls = torch.nn.functional.one_hot(actions.long(), ACTIONS).float()
+    return model(torch.cat((state, controls), dim=1))
+
+
+def crossing_logits(output: Any) -> Any:
+    return _torch().cat((output[:, CROSS : CROSS + 4], output[:, STATE : STATE + 1]), dim=1)
+
+
+def crossing(state: Any) -> Any:
+    torch = _torch()
+    bits = state[:, CROSS : CROSS + 4]
+    return torch.cat((bits, 1 - bits.sum(1, keepdim=True)), dim=1).argmax(1)
+
+
+def objective(output: Any, rows: Any) -> Any:
+    f = _torch().nn.functional
+    target = rows[:, -STATE:]
+    return (
+        f.mse_loss(output[:, :HIDDEN], target[:, :HIDDEN])
+        + f.mse_loss(output[:, HIDDEN:CROSS], target[:, HIDDEN:CROSS])
+        + f.mse_loss(output[:, CROSS + 4 : STATE - ACTIONS], target[:, CROSS + 4 : STATE - ACTIONS])
+        + f.cross_entropy(crossing_logits(output), crossing(target))
+        + f.binary_cross_entropy_with_logits(output[:, STATE - ACTIONS : STATE], target[:, -ACTIONS:])
+        + f.cross_entropy(output[:, STATE + 1 : -1], rows[:, STATE + 1].clamp(-10, 10).long() + 10)
+        + f.binary_cross_entropy_with_logits(output[:, -1], rows[:, STATE + 2])
+    )
+
+
+def predict(model: Any, state: Any, actions: Any) -> tuple[Any, Any, Any]:
+    torch = _torch()
+    output = raw(model, state, actions)
+    nxt = output[:, :STATE].clone()
+    nxt[:, :HIDDEN].clamp_(-1, 1)
+    direction = crossing_logits(output).argmax(1)
+    nxt[:, CROSS : CROSS + 4] = torch.nn.functional.one_hot(direction, 5)[:, :4]
+    nxt[:, -ACTIONS:] = (nxt[:, -ACTIONS:] > 0).float()
+    # Wait is always legal for live lanes. Future masks are estimates only.
+    nxt[:, -ACTIONS + 5] = 1
+    return nxt, (output[:, STATE + 1 : -1].argmax(1) - 10).float(), output[:, -1].sigmoid()
+
+
+def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str) -> tuple[Any, list[float]]:
+    torch = _torch()
+    torch.manual_seed(seed)
+    model = build().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
+    rows = torch.from_numpy(np.concatenate(data))
+    history = []
+    for _ in range(epochs):
+        total = torch.zeros((), device=device)
+        for idx in torch.randperm(len(rows)).split(batch):
+            sample = rows.index_select(0, idx).to(device)
+            loss = objective(raw(model, sample[:, :STATE], sample[:, STATE]), sample)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
+            total += loss.detach() * len(idx)
+        history.append(total.item() / len(rows))
+    return model.cpu().eval(), history
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[str, Any]]:
+    """Replay recorded controls open-loop. Never cross an episode boundary."""
+    if not 1 <= horizon <= 8:
+        raise ValueError("use a horizon from 1 to 8")
+    torch = _torch()
+    eligible = [e for e in episodes if len(e) >= horizon]
+    if not eligible:
+        raise ValueError("no trajectory covers this horizon")
+    # Keep all available starts. Remove each terminal row before continuing.
+    rows = torch.from_numpy(np.concatenate(episodes))
+    starts = rows[:, :STATE]
+    state = starts
+    indices = torch.arange(len(rows))
+    reports = []
+    with torch.inference_mode():
+        for k in range(horizon):
+            if k:
+                live = rows[indices, STATE + 2] == 0
+                indices = indices[live] + 1
+                starts = starts[live]
+                state = state[live]
+            future = rows[indices]
+            state, reward, done = predict(model, state, future[:, STATE])
+            target = future[:, -STATE:]
+            truth = crossing(target)
+            y = future[:, STATE + 2]
+            r = future[:, STATE + 1].clamp(-10, 10)
+            reports.append(
+                dict(
+                    depth=k + 1,
+                    samples=len(future),
+                    crossing_accuracy=(crossing(state) == truth).float().mean().item(),
+                    persistence_accuracy=(crossing(starts) == truth).float().mean().item(),
+                    stationary_accuracy=(truth == 4).float().mean().item(),
+                    hidden_mse=(state[:, :HIDDEN] - target[:, :HIDDEN]).square().mean().item(),
+                    persistence_hidden_mse=(starts[:, :HIDDEN] - target[:, :HIDDEN]).square().mean().item(),
+                    mask_exact=(state[:, -ACTIONS:] == target[:, -ACTIONS:]).all(1).float().mean().item(),
+                    reward_mae=(reward - r).abs().mean().item(),
+                    step_cost_mae=(-1 - r).abs().mean().item(),
+                    terminal_brier=(done - y).square().mean().item(),
+                    terminal_count=int(y.sum().item()),
+                )
+            )
+    return reports
+
+
+def choose(
+    actor: Any, model: Any, current: np.ndarray, scores: Any, visits: Counter[tuple[int, int]], position: tuple[int, int], horizon: int
+) -> int:
+    """Score legal first moves, following the frozen policy in predicted states."""
+    torch = _torch()
+    candidates = np.flatnonzero(current[-ACTIONS:][:4])
+    if not len(candidates):
+        return int(scores.argmax().item())
+    slots = torch.from_numpy(candidates.astype(np.int64))
+    state = torch.from_numpy(current).expand(len(slots), -1)
+    locations = np.tile(position, (len(slots), 1))
+    weight = np.ones(len(slots))
+    values = scores.flatten()[slots].numpy() * 0.07
+    for _ in range(horizon):
+        state, reward, done = predict(model, state, slots)
+        direction = crossing(state).numpy()
+        locations += MOVES[direction]
+        for i, (x, y) in enumerate(locations):
+            novelty = 1 / (1 + visits[(int(x), int(y))]) if direction[i] != 4 else 0
+            values[i] += weight[i] * (novelty + 0.1 * float(reward[i]))
+        weight *= 0.9 * (1 - done.numpy())
+        slots = _masked(actor["policy"](state[:, :HIDDEN]), state[:, -ACTIONS:]).argmax(1)
+    return int(candidates[values.argmax()])
+
+
+def rollout(actor: Any, model: Any, env: Any, seed: int, horizon: int, patience: int) -> dict[str, Any]:
+    """Use odometry from public crossings. Replan only after exploration stalls."""
+    torch = _torch()
+    batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
+    previous = hidden = None
+    pos = (0, 0)
+    visits: Counter[tuple[int, int]] = Counter({pos: 1})
+    ticks = reward = stalled = searches = changes = 0
+    with torch.inference_mode():
+        while True:
+            scores, hidden, state = advance(actor, batch, previous, hidden)
+            slot = int(scores.argmax().item())
+            if model is not None and stalled >= patience and slot not in (6, 7):
+                selected = choose(actor, model, state, scores, visits, pos, horizon)
+                changes += int(selected != slot)
+                searches += 1
+                slot = selected
+            batch = Batch.unpack(env.step(np.array([slot], dtype=np.int64)), DIM)
+            bits = batch.features[0, -MOTION + 8 : -MOTION + 12]
+            dx, dy = bits @ MOVES[:4]
+            pos = pos[0] + int(dx), pos[1] + int(dy)
+            stalled = 0 if pos not in visits or slot in (6, 7) else stalled + 1
+            visits[pos] += 1
+            ticks += 1
+            previous = slot
+            reward += int(batch.rewards[0])
+            if batch.terminated[0] or batch.truncated[0]:
+                return dict(seed=seed, ticks=ticks, reward=reward, searches=searches, changes=changes, outcome=env.terminal_reasons()[0])
+
+
+def train(
+    actor_path: Path,
+    path: Path,
+    *,
+    start: int = 512,
+    count: int = 128,
+    epochs: int = 16,
+    batch: int = 512,
+    seed: int = 7,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    if min(epochs, batch) < 1 or seed < 0:
+        raise ValueError("use positive epochs and batch size and a nonnegative seed")
+    if path.resolve() == actor_path.resolve():
+        raise ValueError("save dynamics separately from the frozen policy")
+    if device not in ("cpu", "cuda") or (device == "cuda" and not _torch().cuda.is_available()):
+        raise ValueError("choose CPU or an available CUDA device")
+    actor = rp.load(actor_path)
+    checksum = digest(actor_path)
+    data = collect(actor, start, count)
+    model, history = fit(data, epochs, batch, seed, device)
+    info = dict(
+        format=FORMAT,
+        actor_sha256=checksum,
+        start=start,
+        count=count,
+        epochs=epochs,
+        batch=batch,
+        seed=seed,
+        device=device,
+        transitions=sum(map(len, data)),
+        loss=history,
+    )
+    _save(path, dict(**info, model=model.state_dict()))
+    return info
+
+
+def load(actor_path: Path, path: Path) -> tuple[Any, Any]:
+    saved = _torch().load(path, map_location="cpu", weights_only=True)
+    if not isinstance(saved, dict) or saved.get("format") != FORMAT:
+        raise ValueError("expected a latent physics checkpoint")
+    if saved["actor_sha256"] != digest(actor_path):
+        raise ValueError("use the original GRU checkpoint paired with these dynamics")
+    model = build()
+    model.load_state_dict(saved["model"])
+    return rp.load(actor_path), model.eval()
+
+
+def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    if not pairs:
+        raise ValueError("no paired episodes")
+    # Resample seed numbers as blocks since layouts reuse the same seeds.
+    deltas: Counter[int] = Counter()
+    counts: Counter[int] = Counter()
+    wins = losses = baseline = 0
+    for pair in pairs:
+        a, b = pair["greedy"], pair["lookahead"]
+        if a["seed"] != b["seed"]:
+            raise ValueError("unpaired seeds")
+        initial = int(a["outcome"] == "escaped")
+        delta = int(b["outcome"] == "escaped") - initial
+        wins += int(delta > 0)
+        losses += int(delta < 0)
+        baseline += initial
+        deltas[a["seed"]] += delta
+        counts[a["seed"]] += 1
+    effects = np.array([deltas[s] / counts[s] for s in sorted(counts)])
+    rng = np.random.default_rng(0)
+    intervals = rng.choice(effects, size=(2000, len(effects))).mean(axis=1)
+    return dict(
+        episodes=len(pairs),
+        greedy_escapes=baseline,
+        lookahead_escapes=baseline + wins - losses,
+        gained=wins,
+        lost=losses,
+        delta=(wins - losses) / len(pairs),
+        delta_ci95=np.quantile(intervals, [0.025, 0.975]).tolist(),
+        searches=sum(p["lookahead"]["searches"] for p in pairs),
+        changed_actions=sum(p["lookahead"]["changes"] for p in pairs),
+    )
+
+
+def compare(
+    actor: Any, model: Any, *, count: int = 64, offset: int = 0, partition: str = "validation", horizon: int = 4, patience: int = 12
+) -> dict[str, Any]:
+    if partition not in ("validation", "test") or count < 1 or offset < 0 or offset + count > 1000:
+        raise ValueError("select a seed range inside one 1000-world evaluation partition")
+    if not 1 <= horizon <= 8 or patience < 1:
+        raise ValueError("use 1..8 steps of lookahead and positive patience")
+    start = (8000 if partition == "validation" else 9000) + offset
+    pairs = []
+    levels = {}
+    for level in LEVELS:
+        env = environment(level)
+        subset = []
+        for seed in range(start, start + count):
+            a = rollout(actor, None, env, seed, horizon, patience)
+            b = rollout(actor, model, env, seed, horizon, patience)
+            subset.append(dict(level=level, greedy=a, lookahead=b))
+        levels[level] = summarize(subset)
+        pairs.extend(subset)
+    return dict(
+        partition=partition,
+        start=start,
+        count=count,
+        horizon=horizon,
+        patience=patience,
+        summary=summarize(pairs),
+        levels=levels,
+        pairs=pairs,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("train", "forecast", "compare"):
+        sub = commands.add_parser(name)
+        sub.add_argument("actor_path", type=Path)
+        sub.add_argument("path", type=Path)
+        if name == "train":
+            for flag, default in (("start", 512), ("count", 128), ("epochs", 16), ("batch", 512), ("seed", 7)):
+                sub.add_argument("--" + flag, type=int, default=default)
+            sub.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+        else:
+            sub.add_argument("--count", type=int, default=16 if name == "forecast" else 64)
+            sub.add_argument("--horizon", type=int, choices=range(1, 9), default=4)
+            if name == "compare":
+                sub.add_argument("--patience", type=int, default=12)
+                sub.add_argument("--offset", type=int, default=0)
+                sub.add_argument("--partition", choices=("validation", "test"), default="validation")
+    args = vars(parser.parse_args())
+    command = args.pop("command")
+    try:
+        _torch().set_num_threads(1)
+        if command == "train":
+            result = train(**args)
+        else:
+            actor_path, path = args.pop("actor_path"), args.pop("path")
+            actor, model = load(actor_path, path)
+            if command == "forecast":
+                episodes = collect(actor, 8000, args["count"], validation=True)
+                result = dict(predictions=forecast(model, episodes, args["horizon"]))
+            else:
+                result = compare(actor, model, **args)
+            result.update(actor_sha256=digest(actor_path), model_sha256=digest(path))
+        print(json.dumps(result, indent=2))
+    except (RuntimeError, OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
