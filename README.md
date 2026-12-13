@@ -123,6 +123,8 @@ Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini.
 
 ## Fast local runs
 
+[Train an action-conditioned world model](docs/latent-dynamics.md) and compare the frozen GRU with optional lookahead using `embodied dynamics --help`.
+
 [Train one recurrent physics policy across four layouts](docs/recurrent-physics.md) with `embodied recurrent train gru.pt`. Compare against `embodied recurrent evaluate gru.pt --reset-memory`.
 
 [Train a navigation policy from planner demonstrations](docs/physics-imitation.md) with `embodied imitate train trail.pt` and evaluate it with `embodied imitate evaluate trail.pt`.
