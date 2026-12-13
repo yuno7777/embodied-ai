@@ -207,3 +207,18 @@ Repeat the [detour comparisons](#short-detours-toward-visible-water) with `--off
 | 27 | Familiar | 382 | 375 | 381 | 14 | 0 / 1 |
 
 Unrestricted detours gained 13 net escapes on larger layouts and lost 13 on familiar layouts. The gate reduced these changes to +2 and −4. Only six paired outcomes changed with gating and the actors share validation seeds. Keep both detour rules experimental.
+
+## Where water detours lose time
+
+Use the unrestricted [detour commands](#short-detours-toward-visible-water) at offsets 640 and 896 with counts 256 and 104 respectively. The `detour_outcomes` section includes only episodes with a changed action. For each layout group and offset, concatenate the three actors' `pairs` lists and pass them to `embodied_ai.survival.detour_summary` to reproduce the pooled counts and medians.
+
+Delays start at the first redirected movement. Each pickup or drink contributes only its first subsequent confirmed event. The next door is the first opening after redirect, matched by ordinal to the on-path arm. Both arms must agree on all earlier openings. Timing deltas subtract the on-path tick from the detour tick and require both arms to reach that milestone. A missing median is null. Escape gains and losses include unmatched outcomes.
+
+| Seeds | Layouts | Redirects | Pickups | Drinks | Next door on path / detour | Matched doors / median delta | Matched escapes / median delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8640–8895 | Larger | 299 | 296 | 296 | 207 / 228 | 206 / +4.5 | 19 / +2 |
+| 8640–8895 | Familiar | 609 | 609 | 608 | 567 / 535 | 524 / +2 | 520 / +1 |
+| 8896–8999 | Larger | 125 | 125 | 123 | 93 / 97 | 93 / +3 | 14 / −5.5 |
+| 8896–8999 | Familiar | 253 | 253 | 253 | 246 / 237 | 234 / +3 | 224 / +1 |
+
+All four groups had a median delay of two ticks to pickup and three to drinking. Collection failures were rare. Despite similar pickup times, familiar worlds reached fewer subsequent doors with detours in both seed ranges. The small number of paired larger escapes limits conclusions about speed. Check where the route first diverges after drinking before attributing the losses to travel time alone.

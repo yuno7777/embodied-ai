@@ -157,6 +157,9 @@ def test_detour_compares_on_path_collection_and_resets_budget(monkeypatch):
     standard = sv.compare(model, lanes=2, **options)
     report = sv.compare(model, lanes=2, detour=True, **options)
     assert report["detour"]
+    assert "detour_outcomes" not in standard
+    assert report["detour_outcomes"]["pickup_delay"] == dict(count=2, median_ticks=2)
+    assert report["detour_outcomes"]["drink_delay"] == dict(count=2, median_ticks=20)
     assert report["baseline"]["redirected"] == 0 and report["extended"]["redirected"] == 2
     for before, after in zip(standard["pairs"], report["pairs"], strict=True):
         assert before["extended"] == after["baseline"]
@@ -282,3 +285,30 @@ def test_redirect_summary_partitions_pairs_at_first_change():
         dict(**context, before_first_open=False, episodes=1, gained=0, lost=0),
         dict(**context, before_first_open=True, episodes=2, gained=1, lost=1),
     ]
+
+
+def test_detour_outcomes_match_only_shared_milestones():
+    def pair(a, b, first, second):
+        return dict(
+            baseline=dict(opens=a, outcome=first, ticks=90),
+            extended=dict(opens=b, outcome=second, ticks=89, detour_ticks=[9, 10], water_pickups=[12], drinks=[13, 22]),
+        )
+
+    pairs = [
+        pair([1, 14], [1, 17], "escaped", "escaped"),
+        pair([1], [1, 18], "dead", "escaped"),
+        pair([1, 13], [1], "escaped", "dead"),
+        dict(baseline={}, extended=dict(detour_ticks=[])),
+    ]
+    assert sv.detour_summary(pairs) == dict(
+        redirected=3,
+        pickup_delay=dict(count=3, median_ticks=3),
+        drink_delay=dict(count=3, median_ticks=4),
+        next_door_delta=dict(count=1, median_ticks=3, baseline_reached=2, extended_reached=2),
+        escape_delta=dict(count=1, median_ticks=-1),
+        gained=1,
+        lost=1,
+    )
+    assert sv.detour_summary([])["drink_delay"] == dict(count=0, median_ticks=None)
+    with pytest.raises(ValueError, match="door history"):
+        sv.detour_summary([pair([1, 4], [1, 11], "dead", "dead")])
