@@ -54,13 +54,17 @@ class Progress:
             self.longest_idle = max(self.longest_idle, self.idle)
 
 
-def run_arm(actor: Any, level: str, count: int, offset: int, lanes: int, amount: int, water: bool = False) -> list[dict[str, Any]]:
+def run_arm(
+    actor: Any, level: str, count: int, offset: int, lanes: int, amount: int, water: bool = False, drink_at: int | None = 80
+) -> list[dict[str, Any]]:
     progress = [Progress() for _ in range(count)]
 
     def record(i: int, x: Any, hidden: Any, scores: Any, slot: int, previous: int) -> int:
         if previous >= 0:
             progress[i].observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], previous)
-        if water and x[rp.DIM + 8] and (progress[i].water_attempts == 0 or round(float(x[2]) * 100) <= 80):
+        if water and x[rp.DIM + 8]:
+            if progress[i].water_attempts and (drink_at is None or round(float(x[2]) * 100) > drink_at):
+                return slot
             progress[i].water_attempts += 1
             return 8
         return slot
@@ -100,8 +104,24 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def compare(
-    actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, refill: int | None = None, holdout: bool = False, water: bool = False
+    actor: Any,
+    *,
+    count: int = 64,
+    offset: int = 0,
+    lanes: int = 32,
+    refill: int | None = None,
+    holdout: bool = False,
+    water: bool = False,
+    drink_at: int | None = None,
+    pickup_only: bool = False,
 ) -> dict[str, Any]:
+    if drink_at is not None or pickup_only:
+        if not water:
+            raise ValueError("drink timing and pickup-only require --water")
+        if drink_at is not None and (pickup_only or not 0 <= drink_at <= 80):
+            raise ValueError("choose pickup-only or a drink threshold of 0..80")
+    if water and drink_at is None and not pickup_only:
+        drink_at = 80
     if water and refill is not None:
         raise ValueError("choose either water actions or a free refill")
     if refill is None and not water:
@@ -111,7 +131,7 @@ def compare(
     pairs = []
     levels = {}
     for level in HOLDOUTS if holdout else LEVELS:
-        arms = [run_arm(actor, level, count, offset, lanes, 0), run_arm(actor, level, count, offset, lanes, refill or 0, water)]
+        arms = [run_arm(actor, level, count, offset, lanes, 0), run_arm(actor, level, count, offset, lanes, refill or 0, water, drink_at)]
         subset = []
         for baseline, extended in zip(*arms, strict=True):
             # Check the shared decisions before the first intervention. Catch any
@@ -137,6 +157,8 @@ def compare(
         refill=refill,
         refill_tick=None if water else 100,
         water_actions=water,
+        drink_at=drink_at,
+        pickup_only=pickup_only,
         levels=levels,
         summary=rp.paired_summary(pairs, "baseline", "extended"),
         baseline=summarize([p["baseline"] for p in pairs]),
@@ -152,7 +174,10 @@ def main() -> None:
         parser.add_argument("--" + key, type=int, default=value)
     intervention = parser.add_mutually_exclusive_group()
     intervention.add_argument("--refill", type=int)
-    intervention.add_argument("--water", action="store_true", help="pick up water underfoot and drink at 80 hydration or below")
+    intervention.add_argument("--water", action="store_true", help="pick up water underfoot and drink at 80 hydration or below by default")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--drink-at", type=int, help="with --water, drink at or below this hydration (0..80)")
+    timing.add_argument("--pickup-only", action="store_true", help="with --water, collect the flask without drinking")
     parser.add_argument("--holdout", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("path")

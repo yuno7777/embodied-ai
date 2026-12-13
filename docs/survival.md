@@ -55,3 +55,26 @@ The following validation results use seeds 8640–8895, 32 lanes, and uniform GR
 | 27 | Larger | 35 / 512 | 74 | 359 | 41 | 2 | +5.08 to +10.16 |
 
 This tests a hand-written controller with an expanded action interface. The policy weights are unchanged. Gains are consistent on larger layouts, but each seed also loses some previously successful episodes. Keep water optional for comparable benchmarks.
+
+## Does drink timing matter?
+
+Repeat the larger-layout comparison above with the same three actors. The pickup-only control spends the pickup tick and carries the flask. It isolates the additional effect of drinking, including its tick cost and subsequent changes in policy state. A threshold of zero waits for depletion. Thresholds above 80 could waste part of the refill and are excluded.
+
+```sh
+embodied survival actor.pt --water --holdout --offset 640 --count 256 --pickup-only
+for h in 0 20 50 80; do
+  embodied survival actor.pt --water --holdout --offset 640 --count 256 --drink-at "$h" > "water-$h.json"
+done
+```
+
+Escapes per 512 matched worlds on validation seeds 8640–8895 follow. The final columns compare zero against 80, counting changes in both directions.
+
+| Training seed | No water | Pickup only | At 0 | At 20 | At 50 | At 80 | Gained | Lost | 95% interval (pp) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 7 | 77 | 74 | 138 | 132 | 138 | 137 | 15 | 14 | −1.76 to +2.15 |
+| 17 | 29 | 30 | 72 | 71 | 73 | 71 | 10 | 9 | −1.37 to +1.76 |
+| 27 | 35 | 40 | 75 | 73 | 71 | 74 | 11 | 10 | −1.56 to +2.15 |
+
+Pair reports by level and seed, checking baseline equality. For each pair pass the two extended rows to `recurrent_physics.paired_summary` with the 80 arm first. All nine paired 95% intervals comparing lower thresholds with 80 include zero. Drinking at 80 added 63, 41 and 34 escapes over pickup alone. Keep 80 for the optional controller. The repeated worlds make these exploratory comparisons.
+
+Of the 17 baseline escapes lost with water at 80 across larger layouts, 14 ended in death with two doors open and three with three open. On familiar layouts, 45 of 46 losses were deaths and one was a timeout. A timing change alone has little support. Next, compare routes before and after pickup to identify where the agent loses progress.

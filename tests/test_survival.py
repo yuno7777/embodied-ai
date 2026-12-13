@@ -116,3 +116,29 @@ def test_water_uses_real_pickup_and_preserves_policy_mask(monkeypatch):
     assert row["drinks"] == [21]
     assert 3 not in row["pickups"]
     assert result["refill"] is None
+    assert result["drink_at"] == 80 and not result["pickup_only"]
+    for threshold in (50, 0, None):
+        report = sv.compare(actor, count=1, offset=576, water=True, holdout=True, drink_at=threshold, pickup_only=threshold is None)
+        extended = report["pairs"][0]["extended"]
+        assert extended["water_pickups"] == [3]
+        expected = [] if threshold is None else [101 - threshold]
+        assert extended["drinks"] == expected
+        assert extended["water_ticks"] == [3, *expected]
+        assert report["drink_at"] == threshold
+        assert report["pickup_only"] == (threshold is None)
+        assert report["pairs"][0]["baseline"] == result["pairs"][0]["baseline"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"pickup_only": True},
+        {"drink_at": 0},
+        {"water": True, "drink_at": -1},
+        {"water": True, "drink_at": 81},
+        {"water": True, "drink_at": 0, "pickup_only": True},
+    ],
+)
+def test_invalid_timing_options(options):
+    with pytest.raises(ValueError, match="pickup-only"):
+        sv.compare(None, **options)
