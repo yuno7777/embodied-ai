@@ -1,5 +1,5 @@
 //! Optional fixed-point, cardinal locomotion for generated arena worlds.
-use crate::{Action, Direction, Environment, Pos, StepResult};
+use crate::{Action, Direction, Environment, Observation, Pos, StepResult};
 use serde::Serialize;
 
 pub const UNIT: i32 = 1024;
@@ -88,8 +88,22 @@ impl Motion {
     /// Each command spends one simulation turn. Only actual center crossings
     /// become grid moves. Interactions engage the brake, while wait coasts.
     pub fn step(&mut self, env: &mut Environment, action: Action) -> StepResult {
+        let resolved = self.resolve(env, action);
+        env.step(resolved)
+    }
+
+    pub fn step_for_training(
+        &mut self,
+        env: &mut Environment,
+        action: Action,
+    ) -> (Observation, i32) {
+        let resolved = self.resolve(env, action);
+        env.step_for_training(resolved)
+    }
+
+    fn resolve(&mut self, env: &mut Environment, action: Action) -> Action {
         if env.done {
-            return env.step(action);
+            return action;
         }
         self.crossed = None;
         self.contact = false;
@@ -104,7 +118,7 @@ impl Motion {
         // Build the returned sensor frame and discoveries with the new light level.
         env.scenario.vision_radius =
             (self.daylight_radius - i32::from((env.step + 1) % 64 >= 40)).max(1);
-        env.step(resolved)
+        resolved
     }
 
     fn integrate(&mut self, env: &Environment, input: Option<Direction>) -> Action {
