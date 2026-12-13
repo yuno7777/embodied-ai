@@ -1,0 +1,136 @@
+"""Measure frozen-policy survival with and without a one-time hydration refill."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from statistics import median
+from typing import Any
+
+from . import recurrent_physics as rp
+from .imitation import HOLDOUTS, LEVELS
+from .latent_dynamics import digest
+from .native_rollouts import MOTION_FEATURES
+from .navigation import DELTAS, Point
+from .train_native import _torch
+
+
+@dataclass
+class Progress:
+    """Follow public crossings up to each decision, resetting history at interactions."""
+
+    cell: Point = (0, 0)
+    seen: set[Point] = field(default_factory=lambda: {(0, 0)})
+    route: list[Point] = field(default_factory=lambda: [(0, 0)])
+    contacts: int = 0
+    loops: int = 0
+    idle: int = 0
+    longest_idle: int = 0
+
+    def observe(self, motion: Any, previous: int) -> None:
+        self.contacts += int(motion[7])
+        if previous in (6, 7):
+            self.route = [self.cell]
+            self.idle = 0
+        for index, crossed in enumerate(motion[8:12]):
+            if not crossed:
+                continue
+            dx, dy = DELTAS[index]
+            self.cell = self.cell[0] + dx, self.cell[1] + dy
+            self.seen.add(self.cell)
+            self.route.append(self.cell)
+            # Three consecutive traversals of a short repeating sequence of cells.
+            if any(len(self.route) >= 3 * n and self.route[-3 * n :] == self.route[-n:] * 3 for n in (2, 4, 6)):
+                self.loops += 1
+                self.route = [self.cell]
+            self.idle = 0
+            return
+        if previous not in (6, 7):
+            self.idle += 1
+            self.longest_idle = max(self.longest_idle, self.idle)
+
+
+def run_arm(actor: Any, level: str, count: int, offset: int, lanes: int, amount: int) -> list[dict[str, Any]]:
+    progress = [Progress() for _ in range(count)]
+
+    def record(i: int, x: Any, hidden: Any, scores: Any, slot: int, previous: int) -> int:
+        if previous >= 0:
+            progress[i].observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], previous)
+        return slot
+
+    result = rp.evaluate(
+        actor, level, count, offset=offset, lanes=lanes, trace=True, terminal_sensors=True, survival_refill=amount, controller=record
+    )
+    rows: list[dict[str, Any]] = result["episodes"]
+    for row, memory in zip(rows, progress, strict=True):
+        row.update(visited_cells=len(memory.seen), contacts=memory.contacts, loops=memory.loops, longest_idle=memory.longest_idle)
+    return rows
+
+
+def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    deaths = [row for row in rows if row["outcome"] == "dead"]
+    return dict(
+        episodes_with_loops=sum(r["loops"] > 0 for r in rows),
+        outcomes=dict(Counter(row["outcome"] for row in rows)),
+        truncations=sum(row["truncated"] for row in rows),
+        deaths_after_dehydration=sum(row["dehydration_ticks"] > 0 for row in deaths),
+        death_stage=dict(Counter(f"{len(row['pickups'])} pickups, {len(row['opens'])} doors" for row in deaths)),
+        median_ticks=median(row["ticks"] for row in rows),
+        median_first_open=median(first) if (first := [row["opens"][0] for row in rows if row["opens"]]) else None,
+        reached_tick_100=sum(row["ticks"] >= 100 for row in rows),
+        survived_past_149=sum(row["ticks"] > 149 for row in rows),
+    )
+
+
+def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, refill: int = 50, holdout: bool = False) -> dict[str, Any]:
+    if not 1 <= refill <= 99:
+        raise ValueError("use a refill of 1..99 units")
+    pairs = []
+    levels = {}
+    for level in HOLDOUTS if holdout else LEVELS:
+        arms = [run_arm(actor, level, count, offset, lanes, amount) for amount in (0, refill)]
+        subset = []
+        for baseline, extended in zip(*arms, strict=True):
+            # Both policies choose action 100 before the intervention. Catch any
+            # pre-treatment divergence instead of silently treating it as an effect.
+            a, b = baseline.pop("trace"), extended.pop("trace")
+            if a[:100] != b[:100] or (min(len(a), len(b)) < 100 and baseline != extended):
+                raise ValueError(f"pre-refill divergence at {level} seed {baseline['seed']}")
+            subset.append(dict(level=level, baseline=baseline, extended=extended))
+        pairs.extend(subset)
+        levels[level] = rp.paired_summary(subset, "baseline", "extended")
+    return dict(
+        count=count,
+        offset=offset,
+        lanes=lanes,
+        refill=refill,
+        refill_tick=100,
+        levels=levels,
+        summary=rp.paired_summary(pairs, "baseline", "extended"),
+        baseline=summarize([p["baseline"] for p in pairs]),
+        extended=summarize([p["extended"] for p in pairs]),
+        pairs=pairs,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    for key, value in (("count", 64), ("offset", 0), ("lanes", 32), ("refill", 50)):
+        parser.add_argument("--" + key, type=int, default=value)
+    parser.add_argument("--holdout", action="store_true")
+    args = vars(parser.parse_args())
+    path = args.pop("path")
+    try:
+        _torch().set_num_threads(1)
+        report = compare(rp.load(path), **args)
+        print(json.dumps(dict(actor_sha256=digest(path), **report), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -20,9 +20,11 @@ FORMAT = "physics-clone-v1"
 DIM = feature_dim(True)
 
 
-def environment(level: str, key_actions: bool = True, *, lanes: int = 1) -> Any:
+def environment(level: str, key_actions: bool = True, *, lanes: int = 1, evaluation_refill: int = 0) -> Any:
     from .train_navigation import challenge
 
+    if not 0 <= evaluation_refill <= 99 or (evaluation_refill and not key_actions):
+        raise ValueError("use 0..99 refill units with key-action physics")
     if level == "default" and not key_actions:
         return _new_env(lanes, "normal", True)
     try:
@@ -48,7 +50,10 @@ def environment(level: str, key_actions: bool = True, *, lanes: int = 1) -> Any:
     else:
         raise ValueError("unknown level")
     try:
-        return PyEncodedVecEnv(lanes, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions)
+        options: dict[str, Any] = {"evaluation_refill": evaluation_refill} if evaluation_refill else {}
+        return PyEncodedVecEnv(
+            lanes, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions, **options
+        )
     except TypeError as exc:
         raise RuntimeError("rebuild the extension with python bootstrap.py --native") from exc
 

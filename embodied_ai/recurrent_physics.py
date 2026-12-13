@@ -133,6 +133,7 @@ def evaluate(
     device: str = "cpu",
     trace: bool = False,
     terminal_sensors: bool = False,
+    survival_refill: int | None = None,
     timings: Counter[str] | None = None,
     offset: int = 0,
     controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
@@ -148,7 +149,9 @@ def evaluate(
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable, use auto or cpu")
     lanes = min(lanes, count)
-    env = environment(level, lanes=lanes)
+    env = environment(level, lanes=lanes, evaluation_refill=survival_refill or 0)
+    if survival_refill is not None and not hasattr(env, "survival_events"):
+        raise RuntimeError("rebuild sim_py with python bootstrap.py --native for survival profiling")
     if lanes > 1 and not hasattr(env, "discard_finished"):
         raise RuntimeError("rebuild sim_py with python bootstrap.py --native for batched evaluation")
     model = model.to(device).eval()
@@ -212,6 +215,14 @@ def evaluate(
             reasons = env.terminal_reasons()
             for i in done:
                 episodes[active[i]]["outcome"] = reasons[i]
+                if survival_refill is not None:
+                    events = env.survival_events(i)
+                    episodes[active[i]].update(
+                        pickups=[tick for kind, tick in events if kind == "ItemPickedUp"],
+                        opens=[tick for kind, tick in events if kind == "DoorOpened"],
+                        dehydration_ticks=sum(kind == "DehydrationDamage" for kind, _ in events),
+                        truncated=bool(rows[i, -1]),
+                    )
                 if terminal_sensors:
                     episodes[active[i]]["resources"] = {
                         key: round(float(value) * 100) for key, value in zip(("health", "energy", "hydration"), rows[i, :3], strict=True)

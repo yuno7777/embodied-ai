@@ -6,13 +6,13 @@
 
 ## Next experiments
 
-1. [Spatial memory](spatial-evaluation.md) improved familiar validation by 16 escapes but larger layouts by just two. Measure resource limits and progress through each lock before changing the policy.
+1. [Resource sensitivity](survival.md) identified a strong hydration constraint. Test earlier key discovery under unchanged rules and report second-door timing and escape counts.
 2. Compare serial and parallel stepping across lane counts and CPU sizes. Native batching reduced median elapsed time by 18% against the prior 32-lane evaluator on one host.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Keep wide and five-room generators outside training. Measure how often a public planner completes each within the survival budget.
 7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Measure demonstration quality by layout and failure stage before testing another ordering or reweighting.
-8. Extend survival evaluation to longer horizons. Report truncation separately from death, success, resource depletion and loops.
+8. Compare purposeful water collection against the free-refill diagnostic. Keep the restricted nine-action benchmark intact and measure detour cost.
 
 After each measured batch, record the evidence, retire completed items and reprioritize the next experiments from observed failures.
