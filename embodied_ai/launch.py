@@ -13,6 +13,7 @@ from typing import Any
 COMMANDS = {
     "arena": "arena",
     "imitate": "imitation",
+    "recurrent": "recurrent_physics",
     "train": "train_native",
     "train-navigation": "train_navigation",
     "evaluate-native": "eval_native",

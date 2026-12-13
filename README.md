@@ -123,6 +123,8 @@ Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini.
 
 ## Fast local runs
 
+[Train one recurrent physics policy across four layouts](docs/recurrent-physics.md) with `embodied recurrent train gru.pt`. Compare against `embodied recurrent evaluate gru.pt --reset-memory`.
+
 [Train a navigation policy from planner demonstrations](docs/physics-imitation.md) with `embodied imitate train trail.pt` and evaluate it with `embodied imitate evaluate trail.pt`.
 
 [Train DQN or PPO with arena physics and evaluate held-out worlds](docs/native-training.md#physics-training-and-held-out-evaluation) using `embodied train dqn --physics` and `embodied evaluate-native` with a saved checkpoint.
