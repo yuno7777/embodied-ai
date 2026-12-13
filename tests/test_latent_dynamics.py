@@ -213,3 +213,67 @@ def test_forecast_rejects_missing_or_early_episode_boundaries():
     trajectory[1:, ld.STATE + 2] = 1
     with pytest.raises(ValueError, match="terminal"):
         ld.forecast(None, [trajectory], 2)
+
+
+def test_stalled_forecast_tracks_starts_across_depth_and_resets():
+    episode = np.zeros((5, 2 * ld.STATE + 3), dtype=np.float32)
+    episode[:, ld.STATE] = 5
+    episode[-1, ld.STATE + 2] = 1
+    short = episode[-2:].copy()
+    episodes = [episode, short]
+    np.testing.assert_array_equal(ld.stalled_starts(episodes, 2), [False, False, True, True, True, False, False])
+    model = ld.build().eval()
+    ordinary = ld.forecast(model, episodes, 4)
+    grouped = ld.forecast(model, episodes, 4, stall_patience=2)
+    assert [r["stalled"]["samples"] for r in grouped] == [3, 2, 1, 0]
+    assert grouped[-1]["stalled"] == {"samples": 0}
+    for full, split in zip(ordinary, grouped, strict=True):
+        assert split["stalled"]["samples"] + split["other"]["samples"] == full["samples"]
+        assert all(split[key] == value for key, value in full.items())
+    with pytest.raises(ValueError, match="patience"):
+        ld.forecast(model, episodes, 1, stall_patience=0)
+
+
+def test_stall_classification_respects_interactions_and_public_crossings():
+    rows = np.zeros((9, 2 * ld.STATE + 3), dtype=np.float32)
+    rows[:, ld.STATE] = [5, 5, 6, 5, 7, 5, 0, 5, 5]
+    rows[6, -ld.STATE + ld.CROSS] = 1
+    rows[-1, ld.STATE + 2] = 1
+    np.testing.assert_array_equal(ld.stalled_starts([rows], 1), [False, True, False, False, False, False, True, False, True])
+
+
+def test_first_search_replay_checks_greedy_branch_and_legal_candidates(monkeypatch):
+    from embodied_ai import search_replay as replay
+
+    actor = ld.rp.build()
+    model = ld.build()
+    with torch.no_grad():
+        for p in actor.parameters():
+            p.zero_()
+        actor["policy"].bias[5] = 1
+        for p in model.parameters():
+            p.zero_()
+    monkeypatch.setattr(ld, "LEVELS", ("default",))
+    report = replay.compare(actor, model, count=1, offset=5, patience=2)
+    row = report["episodes"][0]
+    assert row["seed"] == 8005 and row["tick"] == 3
+    assert row["selected"] == row["greedy"] == 5 and row["depth"] == 0
+    env = ld.environment("default")
+    start = env.reset([0], [(8005, [5, 5])])[0]
+    assert set(row["options"]) == {5, *np.flatnonzero(start[ld.DIM : ld.DIM + 4])}
+    baseline = ld.rollout(actor, None, env, 8005, 4, 2)
+    assert row["options"][5] == dict(ticks=baseline["ticks"], outcome=baseline["outcome"])
+    assert report["summary"]["gained"] == report["summary"]["lost"] == 0
+    no_search = replay.compare(actor, model, count=1, offset=5, patience=5000)
+    assert no_search["summary"]["triggered"] == 0
+    assert no_search["episodes"][0]["outcome"] == baseline["outcome"]
+
+
+@pytest.mark.parametrize(
+    "opts", [dict(count=0), dict(offset=-1), dict(count=2, offset=999), dict(patience=0), dict(horizon=9), dict(confidence=float("nan"))]
+)
+def test_search_replay_rejects_invalid_settings(opts):
+    from embodied_ai import search_replay as replay
+
+    with pytest.raises(ValueError):
+        replay.compare(None, None, **opts)
