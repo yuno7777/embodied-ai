@@ -33,6 +33,8 @@ embodied recurrent evaluate dagger.pt --count 64
 
 This optional DAgger round lets the initial policy act on the next 48 training seeds per layout. The teacher labels each visited state. The next input carries the executed action. Four more epochs fit the combined dataset with a fresh optimizer and a lower learning rate. The command saves the resulting policy separately when given a new filename.
 
+For matched layout ordering experiments and per-seed checkpoint comparisons, see the [curriculum experiment](recurrent-curriculum.md).
+
 ## CPU benchmark
 
 One training run used 86,598 demonstration steps. The table reports escapes on the same 64 validation seeds per layout (8000–8063). The trail baseline was previously trained only on default worlds with engineered spatial memory.

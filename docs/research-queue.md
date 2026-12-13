@@ -12,7 +12,7 @@
 4. Test recovery after collisions and compare memory drift against replayed public crossings.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Keep wide and five-room generators outside training. Measure how often a public planner completes each within the survival budget.
-7. Train a navigation curriculum across terrain difficulty and key chains. Compare against uniform sampling at equal simulator steps.
+7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Measure demonstration quality by layout and failure stage before testing another ordering or reweighting.
 8. Extend survival evaluation to longer horizons. Report truncation separately from death, success, resource depletion and loops.
 
 After each measured batch, record the evidence, retire completed items and reprioritize the next experiments from observed failures.
