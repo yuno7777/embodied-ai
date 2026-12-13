@@ -167,3 +167,35 @@ def test_stage_profile_separates_search_and_inference(tmp_path, monkeypatch):
         assert sum(row["stage_seconds"].values()) + row["other_seconds"] == pytest.approx(row["total_seconds"])
     assert "planning" not in profile["batched"]["stage_seconds"]
     assert profile["adaptive_cpu"]["stage_seconds"]["planning"] >= 0
+
+
+def test_curriculum_reorders_without_dropping_or_resampling():
+    torch.manual_seed(12)
+    uniform = rp.epoch_order(20, False)
+    expected_next = torch.randperm(20)
+    torch.manual_seed(12)
+    staged = rp.epoch_order(20, True)
+    assert torch.equal(rp.epoch_order(20, False), expected_next)
+    assert torch.equal(staged.sort().values, torch.arange(20))
+    assert torch.equal(staged % 4, torch.arange(4).repeat_interleave(5))
+    for layout in range(4):
+        assert torch.equal(staged[staged % 4 == layout], uniform[uniform % 4 == layout])
+    with pytest.raises(ValueError, match="complete sets"):
+        rp.epoch_order(5, True)
+
+
+def test_curriculum_checkpoint_and_paired_comparison(tmp_path, monkeypatch):
+    path = tmp_path / "staged.pt"
+    with pytest.raises(ValueError, match="curriculum"):
+        rp.train(path, epochs=1, curriculum_epochs=2)
+    info = rp.train(path, worlds=2, epochs=2, batch=2, curriculum_epochs=1)
+    assert info["curriculum_epochs"] == 1
+    assert len(info["loss"]) == 2
+    monkeypatch.setattr(rp, "HOLDOUTS", ("wide",))
+    result = rp.compare(path, path, count=2, offset=998, holdout=True, lanes=2)
+    assert result["baseline_sha256"] == result["candidate_sha256"]
+    assert list(result["levels"]) == ["wide"]
+    assert [row["baseline"]["seed"] for row in result["pairs"]] == [8998, 8999]
+    assert result["summary"]["delta_ci95"] == [0.0, 0.0]
+    with pytest.raises(ValueError, match="1000"):
+        rp.compare(path, path, count=2, offset=999)

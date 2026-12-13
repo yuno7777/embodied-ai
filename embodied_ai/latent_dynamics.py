@@ -417,37 +417,12 @@ def load(actor_path: Path, path: Path) -> tuple[Any, Any]:
 
 
 def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
-    if not pairs:
-        raise ValueError("no paired episodes")
-    # Resample seed numbers as blocks since layouts reuse the same seeds.
-    deltas: Counter[int] = Counter()
-    counts: Counter[int] = Counter()
-    wins = losses = baseline = 0
-    for pair in pairs:
-        a, b = pair["greedy"], pair["lookahead"]
-        if a["seed"] != b["seed"]:
-            raise ValueError("unpaired seeds")
-        initial = int(a["outcome"] == "escaped")
-        delta = int(b["outcome"] == "escaped") - initial
-        wins += int(delta > 0)
-        losses += int(delta < 0)
-        baseline += initial
-        deltas[a["seed"]] += delta
-        counts[a["seed"]] += 1
-    effects = np.array([deltas[s] / counts[s] for s in sorted(counts)])
-    rng = np.random.default_rng(0)
-    intervals = rng.choice(effects, size=(2000, len(effects))).mean(axis=1)
-    return dict(
-        episodes=len(pairs),
-        greedy_escapes=baseline,
-        lookahead_escapes=baseline + wins - losses,
-        gained=wins,
-        lost=losses,
-        delta=(wins - losses) / len(pairs),
-        delta_ci95=np.quantile(intervals, [0.025, 0.975]).tolist(),
-        searches=sum(p["lookahead"]["searches"] for p in pairs),
-        changed_actions=sum(p["lookahead"]["changes"] for p in pairs),
-    )
+    metrics = rp.paired_summary(pairs, "greedy", "lookahead")
+    metrics["greedy_escapes"] = metrics.pop("baseline_escapes")
+    metrics["lookahead_escapes"] = metrics.pop("candidate_escapes")
+    metrics["searches"] = sum(p["lookahead"]["searches"] for p in pairs)
+    metrics["changed_actions"] = sum(p["lookahead"]["changes"] for p in pairs)
+    return metrics
 
 
 def batch_rollout(

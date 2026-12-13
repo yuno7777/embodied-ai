@@ -13,7 +13,7 @@ import numpy as np
 
 from . import recurrent_physics as rp
 from .imitation import DIM, HOLDOUTS, LEVELS
-from .latent_dynamics import SearchMemory, digest, summarize
+from .latent_dynamics import SearchMemory, digest
 from .navigation import Point, neighbors
 from .train_native import ACTIONS, _torch
 
@@ -130,10 +130,9 @@ def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, pa
             rows.append(dict(level=level, greedy=greedy, visits=visits, spatial=spatial))
     comparisons = {}
     for base, candidate in (("greedy", "visits"), ("greedy", "spatial"), ("visits", "spatial")):
-        pairs = [dict(greedy=r[base], lookahead=r[candidate]) for r in rows]
-        metrics = summarize(pairs)
-        metrics["baseline_escapes"] = metrics.pop("greedy_escapes")
-        metrics["candidate_escapes"] = metrics.pop("lookahead_escapes")
+        metrics = rp.paired_summary(rows, base, candidate)
+        metrics["searches"] = sum(row[candidate]["searches"] for row in rows)
+        metrics["changed_actions"] = sum(row[candidate]["changes"] for row in rows)
         metrics["transitions"] = dict(Counter(f"{r[base]['outcome']} -> {r[candidate]['outcome']}" for r in rows))
         comparisons[f"{candidate}_vs_{base}"] = metrics
     failures = {}

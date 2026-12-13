@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Callable
@@ -12,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from .imitation import DIM, LEVELS, environment
+from .imitation import DIM, HOLDOUTS, LEVELS, environment
 from .native_rollouts import Batch
 from .navigation import NavigationMap
 from .train_native import ACTIONS, _masked, _save, _torch
@@ -80,7 +81,22 @@ def forward(model: Any, x: Any, hidden: Any = None) -> tuple[Any, Any]:
     return _masked(model["policy"](out), x[..., DIM : DIM + ACTIONS]), state
 
 
-def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str, model: Any = None) -> tuple[Any, list[float]]:
+def epoch_order(size: int, staged: bool) -> Any:
+    """Preserve shuffled order within each layout of the seed-major collection."""
+    torch = _torch()
+    order = torch.randperm(size)
+    if not staged:
+        return order
+    if size % len(LEVELS):
+        raise ValueError("staged training needs complete sets of layouts")
+    return order[torch.argsort(order % len(LEVELS), stable=True)]
+
+
+def fit(
+    data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str, model: Any = None, *, curriculum_epochs: int = 0
+) -> tuple[Any, list[float]]:
+    if not 0 <= curriculum_epochs <= epochs:
+        raise ValueError("curriculum epochs must be between zero and total epochs")
     torch = _torch()
     torch.manual_seed(seed)
     lr = 0.003 if model is None else 0.001
@@ -89,9 +105,9 @@ def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str,
     samples = [torch.from_numpy(e) for e in data]
     loss_history = []
     total = sum(map(len, data))
-    for _ in range(epochs):
+    for epoch in range(epochs):
         loss_sum = torch.zeros((), device=device)
-        for indices in torch.randperm(len(samples)).split(batch):
+        for indices in epoch_order(len(samples), epoch < curriculum_epochs).split(batch):
             seq = [samples[i] for i in indices.tolist()]
             padded = torch.nn.utils.rnn.pad_sequence(seq, batch_first=True, padding_value=-1).to(device)
             logits, _ = forward(model, padded[..., :WIDTH])
@@ -198,8 +214,7 @@ def evaluate(
                 episodes[active[i]]["outcome"] = reasons[i]
                 if terminal_sensors:
                     episodes[active[i]]["resources"] = {
-                        key: round(float(value) * 100)
-                        for key, value in zip(("health", "energy", "hydration"), rows[i, :3], strict=True)
+                        key: round(float(value) * 100) for key, value in zip(("health", "energy", "hydration"), rows[i, :3], strict=True)
                     }
             refill = done[: count - pending]
             if refill:
@@ -242,13 +257,16 @@ def train(
     device: str = "cpu",
     dagger_worlds: int = 0,
     dagger_epochs: int = 4,
+    curriculum_epochs: int = 0,
 ) -> dict[str, Any]:
+    if not 0 <= curriculum_epochs <= epochs:
+        raise ValueError("curriculum epochs must be between zero and total epochs")
     if min(worlds, epochs, batch, dagger_epochs) < 1 or min(start, seed, dagger_worlds) < 0 or start + worlds + dagger_worlds > 8000:
         raise ValueError("use positive training sizes and disjoint training seeds in 0..7999")
     if device not in ("cpu", "cuda") or (device == "cuda" and not _torch().cuda.is_available()):
         raise ValueError("choose CPU or an available CUDA device")
     data = collect(worlds, start)
-    model, loss = fit(data, epochs, batch, seed, device)
+    model, loss = fit(data, epochs, batch, seed, device, curriculum_epochs=curriculum_epochs)
     dagger_loss: list[float] = []
     if dagger_worlds:
         data.extend(collect(dagger_worlds, start + worlds, model.cpu()))
@@ -263,6 +281,7 @@ def train(
         transitions=sum(map(len, data)),
         seed=seed,
         loss=loss,
+        curriculum_epochs=curriculum_epochs,
         dagger_worlds=dagger_worlds,
         dagger_epochs=dagger_epochs if dagger_worlds else 0,
         dagger_loss=dagger_loss,
@@ -280,6 +299,64 @@ def load(path: Path) -> Any:
     return model.eval()
 
 
+def paired_summary(pairs: list[dict[str, Any]], baseline_key: str, candidate_key: str) -> dict[str, Any]:
+    if not pairs:
+        raise ValueError("no paired episodes")
+    # Resample seed numbers as blocks since layouts reuse the same seeds.
+    deltas: Counter[int] = Counter()
+    counts: Counter[int] = Counter()
+    wins = losses = baseline = 0
+    for pair in pairs:
+        a, b = pair[baseline_key], pair[candidate_key]
+        if a["seed"] != b["seed"]:
+            raise ValueError("unpaired seeds")
+        initial = int(a["outcome"] == "escaped")
+        delta = int(b["outcome"] == "escaped") - initial
+        wins += int(delta > 0)
+        losses += int(delta < 0)
+        baseline += initial
+        deltas[a["seed"]] += delta
+        counts[a["seed"]] += 1
+    effects = np.array([deltas[s] / counts[s] for s in sorted(counts)])
+    rng = np.random.default_rng(0)
+    intervals = rng.choice(effects, size=(2000, len(effects))).mean(axis=1)
+    return dict(
+        episodes=len(pairs),
+        baseline_escapes=baseline,
+        candidate_escapes=baseline + wins - losses,
+        gained=wins,
+        lost=losses,
+        delta=(wins - losses) / len(pairs),
+        delta_ci95=np.quantile(intervals, [0.025, 0.975]).tolist(),
+    )
+
+
+def compare(baseline: Path, candidate: Path, *, count: int = 64, offset: int = 0, lanes: int = 32, holdout: bool = False) -> dict[str, Any]:
+    """Run both checkpoints on the same validation seeds and layout families."""
+    models = [load(path) for path in (baseline, candidate)]
+    hashes = []
+    for path in (baseline, candidate):
+        with path.open("rb") as stream:
+            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
+    pairs = []
+    levels = {}
+    for level in HOLDOUTS if holdout else LEVELS:
+        a, b = [evaluate(model, level, count, lanes=lanes, offset=offset, terminal_sensors=True)["episodes"] for model in models]
+        subset = [dict(level=level, baseline=x, candidate=y) for x, y in zip(a, b, strict=True)]
+        levels[level] = paired_summary(subset, "baseline", "candidate")
+        pairs.extend(subset)
+    return dict(
+        baseline_sha256=hashes[0],
+        candidate_sha256=hashes[1],
+        count=count,
+        offset=offset,
+        lanes=lanes,
+        levels=levels,
+        summary=paired_summary(pairs, "baseline", "candidate"),
+        pairs=pairs,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -292,10 +369,18 @@ def main() -> None:
         ("epochs", 16),
         ("seed", 7),
         ("batch", 32),
+        ("curriculum-epochs", 0),
         ("dagger-worlds", 0),
         ("dagger-epochs", 4),
     ):
         training.add_argument("--" + name, type=int, default=default)
+    comparison = commands.add_parser("compare")
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("candidate", type=Path)
+    comparison.add_argument("--count", type=int, default=64)
+    comparison.add_argument("--offset", type=int, default=0)
+    comparison.add_argument("--lanes", type=int, default=32)
+    comparison.add_argument("--holdout", action="store_true")
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("path", type=Path)
     evaluation.add_argument("--level", choices=(*LEVELS, "all"), default="all")
@@ -307,8 +392,11 @@ def main() -> None:
     args = vars(parser.parse_args())
     try:
         _torch().set_num_threads(1)
-        if args.pop("command") == "train":
+        command = args.pop("command")
+        if command == "train":
             report = train(**args)
+        elif command == "compare":
+            report = compare(**args)
         else:
             model = load(args.pop("path"))
             level = args.pop("level")
