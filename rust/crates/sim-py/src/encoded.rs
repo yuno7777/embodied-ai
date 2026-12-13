@@ -345,10 +345,12 @@ impl PyEncodedVecEnv {
         Ok(rows.into_pyarray(py))
     }
 
+    #[pyo3(signature = (actions, *, parallel=true))]
     fn step<'py>(
         &mut self,
         py: Python<'py>,
         actions: PyReadonlyArray1<'py, i64>,
+        parallel: bool,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         // Own the tiny index vector before releasing the GIL. A caller may mutate its array.
         let slots = actions.as_slice()?.to_vec();
@@ -367,7 +369,7 @@ impl PyEncodedVecEnv {
         let width = self.width();
         let mut data = vec![0f32; width * self.size];
         py.allow_threads(|| {
-            if self.size < 8 {
+            if !parallel || self.size < 8 {
                 for ((lane, slot), row) in self
                     .lanes
                     .iter_mut()
@@ -387,6 +389,16 @@ impl PyEncodedVecEnv {
         Ok(Array2::from_shape_vec((self.size, width), data)
             .unwrap()
             .into_pyarray(py))
+    }
+
+    /// Permanently shrink a draining batch, preserving the order of live lanes.
+    fn discard_finished(&mut self) -> PyResult<()> {
+        if self.lanes.iter().all(|lane| lane.env.done) {
+            return Err(PyValueError::new_err("expected at least one live lane"));
+        }
+        self.lanes.retain(|lane| !lane.env.done);
+        self.size = self.lanes.len();
+        Ok(())
     }
 
     /// Structured public input for the map planner, with no researcher snapshot.

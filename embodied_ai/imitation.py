@@ -19,11 +19,11 @@ FORMAT = "physics-clone-v1"
 DIM = feature_dim(True)
 
 
-def environment(level: str, key_actions: bool = True) -> Any:
+def environment(level: str, key_actions: bool = True, *, lanes: int = 1) -> Any:
     from .train_navigation import challenge
 
     if level == "default" and not key_actions:
-        return _new_env(1, "normal", True)
+        return _new_env(lanes, "normal", True)
     try:
         from sim_py import PyEncodedVecEnv
     except ImportError as exc:
@@ -33,7 +33,7 @@ def environment(level: str, key_actions: bool = True) -> Any:
         raise ValueError("unknown level")
     cfg = challenge(level)
     try:
-        return PyEncodedVecEnv(1, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions)
+        return PyEncodedVecEnv(lanes, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions)
     except TypeError as exc:
         raise RuntimeError("rebuild the extension with python bootstrap.py --native") from exc
 
