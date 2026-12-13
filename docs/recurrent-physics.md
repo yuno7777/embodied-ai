@@ -62,3 +62,18 @@ embodied recurrent evaluate gru.pt --partition test --count 256
 Test seeds 9000–9255 were excluded from training. The default subset overlaps the previous trail benchmark. Layouts are drawn from the same generators used in training. The total counts episodes across four configurations, with 256 distinct seed numbers. These results do not establish performance on unseen generator families, arbitrary action interfaces or other initialization seeds.
 
 On this same test subset with key actions, the earlier trail policy escaped 251, 251, 256 and 255 times respectively (1013/1024). It remains the stronger measured choice for these generated levels. The recurrent policy tests how much can be learned without its explicit map.
+
+## Parallel policy evaluation
+
+```sh
+embodied recurrent evaluate gru.pt --lanes 32 --count 64
+embodied benchmark-recurrent gru.pt --lanes 32 --count 64 --repeats 5
+```
+
+Each simulator runs on CPU. One batched GRU call handles all active worlds per tick, with a separate memory and previous action per world. Completed worlds release their slots for new seeds. When no seeds remain, the batch shrinks. Results stay in seed order. Evaluation defaults to one CPU lane. Choose 1–256 lanes, with at most one lane per seed in each layout.
+
+Both commands accept `--device auto` for CUDA inference when available and CPU otherwise. Explicit `--device cuda` requires CUDA. Transfers and synchronization can outweigh the benefit of GPU inference on small batches. Floating point differences can flip close decisions, so check parity with the benchmark first.
+
+The benchmark checks every action against one CPU lane on validation worlds before timing. It alternates execution order and checks the aggregate and episode reports on every repeat. Times include environment creation, stepping and inference. Checkpoint loading and the full warmup are excluded. Use `--min-speedup 2` on a consistent host to fail below a 2× median throughput ratio. Omit that option on shared CI machines.
+
+On Linux x86-64 with Python 3.12.16, PyTorch 2.9.1 CPU and one Torch thread, the seed 7 policy completed 22,664 ticks across 256 worlds with 233 escapes. Five repeats produced a median 6,070 ticks/s on one lane and 37,129 ticks/s with 32 lanes (6.12×). All validation actions matched. This measures recurrent evaluation only. CUDA throughput is unverified.

@@ -1,0 +1,101 @@
+"""Check action parity and time batched physics evaluation against one CPU lane."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import platform
+from pathlib import Path
+from statistics import median
+from time import perf_counter
+from typing import Any
+
+from . import recurrent_physics as rp
+from .train_native import _torch
+
+
+def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> dict[str, Any]:
+    if repeats < 1:
+        raise ValueError("use at least one timed repeat")
+    torch = _torch()
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    baseline = rp.load(path)
+    candidate = rp.load(path)
+
+    def run(batched: bool, trace: bool = False) -> list[dict[str, Any]]:
+        return [
+            rp.evaluate(
+                candidate if batched else baseline,
+                level,
+                count,
+                lanes=lanes if batched else 1,
+                device=device if batched else "cpu",
+                trace=trace,
+            )
+            for level in rp.LEVELS
+        ]
+
+    # The full warmup is also an action-by-action regression check.
+    reference = run(False, True)
+    if reference != run(True, True):
+        raise ValueError("batched actions or outcomes differ from the single-lane CPU reference")
+    ticks = sum(row["ticks"] for result in reference for row in result["episodes"])
+    for result in reference:
+        for row in result["episodes"]:
+            del row["trace"]
+    times: dict[str, list[float]] = {"scalar": [], "batched": []}
+    for i in range(repeats):
+        for name in ("scalar", "batched") if i % 2 == 0 else ("batched", "scalar"):
+            start = perf_counter()
+            results = run(name == "batched")
+            elapsed = perf_counter() - start
+            if results != reference:
+                raise ValueError("evaluation changed between repeats")
+            times[name].append(elapsed)
+    rates = {name: ticks / median(values) for name, values in times.items()}
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    return dict(
+        platform=platform.platform(),
+        python=platform.python_version(),
+        torch_version=torch.__version__,
+        threads=torch.get_num_threads(),
+        checkpoint_sha256=digest,
+        device=device,
+        lanes=min(lanes, count),
+        worlds=count * len(rp.LEVELS),
+        ticks=ticks,
+        escapes=sum(r["escapes"] for r in reference),
+        seconds=times,
+        ticks_per_second=rates,
+        speedup=rates["batched"] / rates["scalar"],
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--count", type=int, default=64)
+    parser.add_argument("--lanes", type=int, default=32)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--device", choices=("cpu", "auto", "cuda"), default="cpu")
+    parser.add_argument("--min-speedup", type=float, default=0.0)
+    args = vars(parser.parse_args())
+    threshold = args.pop("min_speedup")
+    if not math.isfinite(threshold) or threshold < 0:
+        parser.error("use a finite nonnegative speedup threshold")
+    try:
+        _torch().set_num_threads(1)
+        report = benchmark(**args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(report, indent=2))
+    if report["speedup"] < threshold:
+        parser.exit(1, "batched speedup fell below the configured threshold\n")
+
+
+if __name__ == "__main__":
+    main()

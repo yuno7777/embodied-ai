@@ -14,6 +14,7 @@ COMMANDS = {
     "arena": "arena",
     "imitate": "imitation",
     "recurrent": "recurrent_physics",
+    "benchmark-recurrent": "benchmark_recurrent",
     "dynamics": "latent_dynamics",
     "train": "train_native",
     "train-navigation": "train_navigation",

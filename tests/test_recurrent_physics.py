@@ -81,3 +81,43 @@ def test_training_and_eval_ranges_do_not_overlap(tmp_path):
         rp.evaluate(None, "default", 1001)
     with pytest.raises(ValueError, match="level"):
         rp.environment("unknown")
+
+
+@pytest.mark.parametrize("reset_memory", [True, False])
+def test_batched_actions_match_scalar_after_refill_and_drain(reset_memory):
+    torch.manual_seed(7)
+    model = rp.build()
+    reference = rp.evaluate(model, "vault", 7, trace=True, reset_memory=reset_memory)
+    for lanes in (3, 12):
+        assert rp.evaluate(model, "vault", 7, lanes=lanes, trace=True, reset_memory=reset_memory) == reference
+
+
+def test_benchmark_checks_parity_and_auto_fallback(tmp_path, monkeypatch):
+    from embodied_ai import benchmark_recurrent as bench
+
+    path = tmp_path / "actor.pt"
+    torch.save(dict(format=rp.FORMAT, model=rp.build().state_dict()), path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(rp, "LEVELS", ("default",))
+    result = bench.benchmark(path, 2, 2, 1, "auto")
+    assert result["ticks"] > 0 and result["speedup"] > 0 and result["device"] == "cpu"
+    with pytest.raises(ValueError, match="CUDA"):
+        rp.evaluate(None, "default", 2, device="cuda")
+    with pytest.raises(ValueError, match="lanes"):
+        rp.evaluate(None, "default", 2, lanes=0)
+    with pytest.raises(ValueError, match="repeat"):
+        bench.benchmark(path, 2, 2, 0, "cpu")
+    monkeypatch.setattr(rp, "evaluate", lambda *args, **kwargs: dict(flag=kwargs["lanes"]))
+    with pytest.raises(ValueError, match="differ"):
+        bench.benchmark(path, 2, 2, 1, "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_cuda_inference_keeps_deterministic_wait_traces():
+    model = rp.build()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        model["policy"].bias[5] = 1
+    expected = rp.evaluate(model, "default", 3, trace=True)
+    assert rp.evaluate(model, "default", 3, lanes=2, device="cuda", trace=True) == expected
