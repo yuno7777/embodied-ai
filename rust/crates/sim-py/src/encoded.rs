@@ -9,11 +9,13 @@ use rayon::prelude::*;
 use sim_core::{
     Action, Direction, Environment, Observation, ObservationMode, RewardConfig,
     generator::{WorldGenerator, WorldGeneratorConfig},
+    motion::{Motion, Surface, UNIT},
 };
 
 const DIM: usize = 10 + 7 * 49;
 const ACTIONS: usize = 9;
-const WIDTH: usize = DIM + ACTIONS + 3;
+const GRID_WIDTH: usize = DIM + ACTIONS + 3;
+const MOTION_DIM: usize = 15;
 type Choices = [Option<Action>; ACTIONS];
 const DIRS: [Direction; 4] = [
     Direction::North,
@@ -22,7 +24,32 @@ const DIRS: [Direction; 4] = [
     Direction::West,
 ];
 
-fn encode(obs: &Observation, row: &mut [f32]) -> Choices {
+fn encode(
+    obs: &Observation,
+    row: &mut [f32],
+    env: &Environment,
+    motion: Option<&Motion>,
+) -> Choices {
+    if let Some(body) = motion {
+        let m = body.sensors(env);
+        let extra = &mut row[DIM..DIM + MOTION_DIM];
+        for (dst, value) in extra.iter_mut().zip(m.offset.into_iter().chain(m.velocity)) {
+            *dst = value as f32 / UNIT as f32;
+        }
+        for (i, surface) in [Surface::Stone, Surface::Mud, Surface::Ice]
+            .into_iter()
+            .enumerate()
+        {
+            extra[4 + i] = (m.surface == surface) as u8 as f32;
+        }
+        extra[7] = m.contact as u8 as f32;
+        for (i, direction) in DIRS.into_iter().enumerate() {
+            extra[8 + i] = (m.crossed == Some(direction)) as u8 as f32;
+        }
+        extra[12] = m.rain as u8 as f32;
+        extra[13] = m.night as u8 as f32;
+        extra[14] = m.vision as f32 / 2.;
+    }
     let agent = &obs.agent;
     row[0] = agent.health as f32 / 100.;
     row[1] = agent.energy as f32 / 100.;
@@ -120,14 +147,16 @@ fn encode(obs: &Observation, row: &mut [f32]) -> Choices {
             item_id: id.clone(),
         });
     }
+    let mask = row.len() - ACTIONS - 3;
     for (i, action) in choices.iter().enumerate() {
-        row[DIM + i] = action.is_some() as u8 as f32;
+        row[mask + i] = action.is_some() as u8 as f32;
     }
     choices
 }
 
 struct Lane {
     env: Environment,
+    motion: Option<Motion>,
     choices: Choices,
     trace: Vec<u8>,
 }
@@ -135,17 +164,21 @@ struct Lane {
 impl Lane {
     fn advance(&mut self, slot: usize, row: &mut [f32]) {
         let action = self.choices[slot].take().expect("validated action");
-        let (observation, reward) = self.env.step_for_training(action);
+        let width = row.len();
+        let (observation, reward) = match &mut self.motion {
+            Some(body) => body.step_for_training(&mut self.env, action),
+            None => self.env.step_for_training(action),
+        };
         self.trace.push(slot as u8);
-        self.choices = encode(&observation, row);
+        self.choices = encode(&observation, row, &self.env, self.motion.as_ref());
         let truncated = self.env.done
             && matches!(
                 self.env.terminal_reason.as_deref(),
                 Some("timeout" | "time_limit" | "client_timeout" | "token_budget_exhausted")
             );
-        row[WIDTH - 3] = reward as f32;
-        row[WIDTH - 2] = (self.env.done && !truncated) as u8 as f32;
-        row[WIDTH - 1] = truncated as u8 as f32;
+        row[width - 3] = reward as f32;
+        row[width - 2] = (self.env.done && !truncated) as u8 as f32;
+        row[width - 1] = truncated as u8 as f32;
     }
     fn valid(&self, slot: usize) -> bool {
         !self.env.done && slot < ACTIONS && self.choices[slot].is_some()
@@ -156,12 +189,17 @@ impl Lane {
 pub struct PyEncodedVecEnv {
     generator: WorldGenerator,
     mode: ObservationMode,
+    physics: bool,
     rewards: RewardConfig,
     lanes: Vec<Lane>,
     size: usize,
 }
 
 impl PyEncodedVecEnv {
+    fn width(&self) -> usize {
+        GRID_WIDTH + if self.physics { MOTION_DIM } else { 0 }
+    }
+
     fn build(&self, seed: u64, trace: &[u8]) -> Result<(Lane, Vec<f32>), String> {
         let manifest = self.generator.generate(seed).map_err(|e| e.to_string())?;
         let env = Environment::new_with_reward_config(
@@ -171,10 +209,13 @@ impl PyEncodedVecEnv {
             self.rewards.clone(),
         )
         .map_err(|e| e.to_string())?;
-        let mut row = vec![0.; WIDTH];
-        let choices = encode(&env.observe(), &mut row);
+        let width = self.width();
+        let motion = self.physics.then(|| Motion::new(&env));
+        let mut row = vec![0.; width];
+        let choices = encode(&env.observe(), &mut row, &env, motion.as_ref());
         let mut lane = Lane {
             env,
+            motion,
             choices,
             trace: vec![],
         };
@@ -185,7 +226,7 @@ impl PyEncodedVecEnv {
             row.fill(0.);
             lane.advance(slot as usize, &mut row);
         }
-        row[WIDTH - 3..].fill(0.);
+        row[width - 3..].fill(0.);
         Ok((lane, row))
     }
 }
@@ -193,15 +234,21 @@ impl PyEncodedVecEnv {
 #[pymethods]
 impl PyEncodedVecEnv {
     #[new]
-    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None))]
+    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false))]
     fn new(
         num_envs: usize,
         observation_mode: &str,
         generator_config_json: Option<&str>,
         reward_config_json: Option<&str>,
+        physics: bool,
     ) -> PyResult<Self> {
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be positive"));
+        }
+        if physics && observation_mode != "normal" {
+            return Err(PyValueError::new_err(
+                "physics requires normal observations",
+            ));
         }
         let cfg: WorldGeneratorConfig = generator_config_json
             .map(serde_json::from_str)
@@ -217,6 +264,7 @@ impl PyEncodedVecEnv {
             generator: WorldGenerator::new(cfg)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
             mode: super::parse_mode(observation_mode)?,
+            physics,
             rewards,
             lanes: Vec::new(),
             size: num_envs,
@@ -247,7 +295,7 @@ impl PyEncodedVecEnv {
                     .collect::<Result<Vec<_>, _>>()
             })
             .map_err(PyRuntimeError::new_err)?;
-        let mut rows = Array2::zeros((indices.len(), WIDTH));
+        let mut rows = Array2::zeros((indices.len(), self.width()));
         for ((i, (lane, row)), mut dest) in
             indices.into_iter().zip(built).zip(rows.outer_iter_mut())
         {
@@ -280,14 +328,15 @@ impl PyEncodedVecEnv {
                 "reset all completed lanes and submit one valid action per lane",
             ));
         }
-        let mut data = vec![0f32; WIDTH * self.size];
+        let width = self.width();
+        let mut data = vec![0f32; width * self.size];
         py.allow_threads(|| {
             if self.size < 8 {
                 for ((lane, slot), row) in self
                     .lanes
                     .iter_mut()
                     .zip(&slots)
-                    .zip(data.chunks_mut(WIDTH))
+                    .zip(data.chunks_mut(width))
                 {
                     lane.advance(*slot as usize, row);
                 }
@@ -295,13 +344,34 @@ impl PyEncodedVecEnv {
                 self.lanes
                     .par_iter_mut()
                     .zip(&slots)
-                    .zip(data.par_chunks_mut(WIDTH))
+                    .zip(data.par_chunks_mut(width))
                     .for_each(|((lane, slot), row)| lane.advance(*slot as usize, row));
             }
         });
-        Ok(Array2::from_shape_vec((self.size, WIDTH), data)
+        Ok(Array2::from_shape_vec((self.size, width), data)
             .unwrap()
             .into_pyarray(py))
+    }
+
+    /// Structured public input for the map planner, with no researcher snapshot.
+    fn public_observation(&self, index: usize) -> PyResult<String> {
+        let lane = self
+            .lanes
+            .get(index)
+            .ok_or_else(|| PyValueError::new_err("reset the requested lane first"))?;
+        let mut obs = serde_json::json!(lane.env.observe());
+        if let Some(body) = &lane.motion {
+            obs["motion"] = serde_json::json!(body.sensors(&lane.env));
+        }
+        Ok(obs.to_string())
+    }
+
+    // Evaluator metadata stays out of the numeric policy matrix.
+    fn terminal_reasons(&self) -> Vec<Option<String>> {
+        self.lanes
+            .iter()
+            .map(|lane| lane.env.terminal_reason.clone())
+            .collect()
     }
 
     fn state(&self) -> Vec<(u64, Vec<u8>)> {

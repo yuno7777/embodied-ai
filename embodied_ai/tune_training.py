@@ -31,6 +31,7 @@ def measure(cfg: TrainConfig, steps: int, repeats: int) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("algorithm", choices=("dqn", "ppo"))
+    parser.add_argument("--physics", action="store_true")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--amp", choices=("auto", "none", "bf16", "fp16"), default="auto")
     parser.add_argument("--envs", type=int, default=32)
@@ -48,7 +49,15 @@ def main() -> None:
         results = []
         skipped = []
         for batch in dict.fromkeys(args.batches):
-            cfg = TrainConfig(algorithm=args.algorithm, envs=args.envs, device=args.device, amp=args.amp, batch=batch, seed=args.seed)
+            cfg = TrainConfig(
+                algorithm=args.algorithm,
+                envs=args.envs,
+                device=args.device,
+                amp=args.amp,
+                batch=batch,
+                seed=args.seed,
+                physics=args.physics,
+            )
             try:
                 results.append(measure(cfg, args.steps, args.repeats))
             except torch.cuda.OutOfMemoryError:

@@ -30,8 +30,9 @@ def test_matches_public_observations_and_actions(mode):
 
 
 @pytest.mark.parametrize("workers", [1, 2])
-def test_trace_recovery_and_ordered_resets(workers):
-    with NativeRollouts(4, workers=workers) as vec:
+@pytest.mark.parametrize("physics", [False, True])
+def test_trace_recovery_and_ordered_resets(workers, physics):
+    with NativeRollouts(4, workers=workers, physics=physics) as vec:
         initial = vec.reset([(i, []) for i in range(4)])
         with pytest.raises(ValueError):
             vec.step_async(np.array([5, 5, 5, 9]))
@@ -58,4 +59,49 @@ def test_trace_recovery_and_ordered_resets(workers):
                 break
         else:
             pytest.fail("wait policy should terminate or truncate")
-        assert initial.features.shape == (4, 353)
+        assert initial.features.shape == (4, 368 if physics else 353)
+
+
+def test_physics_features_match_arena_sensors_across_weather_and_light():
+    import json
+
+    from sim_py import PyArena
+
+    from embodied_ai.native_rollouts import DIM, MOTION_FEATURES
+
+    cfg = dict(generator_version=1, min_width=11, max_width=17, min_height=7, max_height=11, max_attempts=16)
+    arena = PyArena(43, json.dumps(cfg), False, physics=True)
+    enc = ObservationEncoder()
+    rng = np.random.default_rng(17)
+    with NativeRollouts(1, physics=True) as vec:
+        batch = vec.reset([(43, [])])
+        for tick in range(80):
+            obs = json.loads(arena.observe())[0]
+            m = obs.pop("motion")
+            extra = [
+                *(v / 1024 for v in m["offset"] + m["velocity"]),
+                *(m["surface"] == ground for ground in ["stone", "mud", "ice"]),
+                m["contact"],
+                *(m["crossed"] == d for d in ["north", "south", "east", "west"]),
+                m["rain"],
+                m["night"],
+                m["vision"] / 2,
+            ]
+            assert len(extra) == len(MOTION_FEATURES)
+            np.testing.assert_array_equal(batch.features[0, :DIM], enc.encode(obs))
+            np.testing.assert_array_equal(batch.features[0, DIM:], extra)
+            np.testing.assert_array_equal(batch.masks[0], discrete_action_mask(obs))
+            if tick in (39, 45, 64):
+                restored = vec.reset(vec.state())
+                np.testing.assert_array_equal(restored.features, batch.features)
+            slot = rng.choice(np.flatnonzero(batch.masks[0, :6]))
+            req = resolve_discrete_action(obs, int(slot)).model_dump(exclude_none=True)
+            reward = json.loads(arena.step(json.dumps([req, {"type": "wait"}])))[0]
+            vec.step_async(np.array([slot]))
+            batch = vec.step_wait()
+            assert batch.rewards[0] == reward
+
+
+def test_physics_requires_normal_mode():
+    with pytest.raises(ValueError, match="normal"):
+        NativeRollouts(1, mode="delayed", physics=True)

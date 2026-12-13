@@ -103,6 +103,7 @@ embodied train --help
 embodied tune --help
 embodied train-navigation --help
 embodied evaluate --help
+embodied evaluate-native --help
 embodied finetune --help
 ```
 
@@ -121,6 +122,8 @@ npm install --prefix frontend/observer
 Copy `.env.example` to `.env`, then set `GEMINI_API_KEY` only when using Gemini. Never commit that file.
 
 ## Fast local runs
+
+[Train DQN or PPO with arena physics and evaluate held-out worlds](docs/native-training.md#physics-training-and-held-out-evaluation) using `embodied train dqn --physics` and `embodied evaluate-native` with a saved checkpoint.
 
 [Run a two-agent match and open a 3D replay](docs/arena.md), or enable automatic curriculum progression and loop recovery.
 

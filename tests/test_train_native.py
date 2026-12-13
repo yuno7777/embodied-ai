@@ -9,8 +9,9 @@ pytest.importorskip("sim_py")
 
 
 @pytest.mark.parametrize("algorithm", ["ppo", "dqn"])
-def test_restart_is_equivalent_to_uninterrupted_training(tmp_path, algorithm):
-    cfg = TrainConfig(algorithm=algorithm, envs=4, horizon=4, batch=8, capacity=24, epochs=2, device="cpu")
+@pytest.mark.parametrize("physics", [True, False])
+def test_restart_is_equivalent_to_uninterrupted_training(tmp_path, algorithm, physics):
+    cfg = TrainConfig(algorithm=algorithm, physics=physics, envs=4, horizon=4, batch=8, capacity=24, epochs=2, device="cpu")
     full, half, resumed = [tmp_path / name for name in ("full", "half", "resume")]
     expected = train(cfg, 128, checkpoint=full)
     train(cfg, 64, checkpoint=half, save_every=16)
@@ -135,6 +136,7 @@ def test_resume_detects_cpu_thread_change(tmp_path):
     with pytest.raises(ValueError, match="--threads"):
         train(cfg, 8, resume=path)
     del data["torch_threads"]
+    del data["config"]["physics"]
     torch.save(data, path)
     assert train(cfg, 8, resume=path)["env_steps"] == 16
 
@@ -174,3 +176,22 @@ def test_tuner_reports_fastest_and_recovers_from_oom(monkeypatch, capsys):
     assert report["out_of_memory"] == [128]
     assert calls[1] == "cleared"
     assert calls.count((64, 8192)) == 2
+
+
+@pytest.mark.parametrize("algorithm", ["dqn", "ppo"])
+def test_evaluate_native_and_prevent_cross_mode_resume(tmp_path, algorithm):
+    from embodied_ai.eval_native import evaluate
+
+    path = tmp_path / "physics.pt"
+    cfg = TrainConfig(algorithm=algorithm, envs=4, horizon=4, physics=True, device="cpu", batch=8)
+    report = train(cfg, 64, checkpoint=path)
+    assert report["feature_dim"] == 368
+    with pytest.raises(ValueError, match="configuration"):
+        train(TrainConfig(algorithm=algorithm, envs=4, horizon=4, device="cpu", batch=8), 64, resume=path)
+    results = evaluate(path, 2)
+    assert results == evaluate(path, 2)
+    for policy in ("greedy", "random", "planner"):
+        assert [e["seed"] for e in results[policy]["episodes"]] == [8000, 8001]
+        assert sum(results[policy]["outcomes"].values()) == 2
+    with pytest.raises(ValueError, match="1000"):
+        evaluate(path, 1001)

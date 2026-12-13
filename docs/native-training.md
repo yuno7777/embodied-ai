@@ -17,6 +17,25 @@ The trainer runs generated worlds in process, using normal public observations a
 
 The default is 32 environments. DQN step counts must be positive multiples of `--envs`. For PPO use multiples of `--envs` times `--horizon` (default 32). A DQN run needs more transitions than the minibatch size to update its weights. Check `optim_steps` in the JSON result.
 
+### Physics training and held-out evaluation
+
+Rebuild the native extension after upgrading. With an activated environment, run the following commands.
+
+```sh
+embodied train dqn --physics --steps 131072 --seed 7 --checkpoint data/checkpoints/terrain-dqn.pt
+embodied train ppo --physics --steps 131072 --seed 7 --checkpoint data/checkpoints/terrain-ppo.pt
+embodied tune ppo --physics --envs 32 --steps 8192 --batches 64 128 256
+embodied evaluate-native data/checkpoints/terrain-ppo.pt --count 64
+```
+
+Physics uses the [arena motion rules](arena.md#terrain-and-motion) in normal observation mode. The input retains the original 353 values and appends 15 public sensors. These are x/y offsets and velocities in cells, one-hot stone/mud/ice, contact, north/south/east/west crossing flags, rain, night and sight radius divided by two. Nine action slots remain unchanged. Wait can coast across a cell boundary. Local, spawned and Gloo workers replay the original action indices to recover the body, lighting and weather.
+
+Repeat `--physics` on resume. Older checkpoints without this field are treated as grid checkpoints. Switching movement modes requires a fresh model. The existing `embodied evaluate` navigation comparison uses grid worlds only.
+
+`evaluate-native` reads the movement mode from a trusted checkpoint. It runs CPU float32 greedy inference, a seeded uniform random policy over allowed actions and a fresh map planner on identical worlds. The planner consumes structured public observations and maintains a map, while the learned policy consumes one numeric frame. The JSON includes the SHA-256 digest, returns, tick counts, outcomes and escape rates. Validation starts at seed 8000. Reserve `--partition test` (starting at 9000) for final evaluation. Each partition supports up to 1000 worlds.
+
+A CPU smoke experiment with the commands above, 32 environments and validation seeds 8000 through 8063 produced 0 escapes for both learned policies and random play. The map planner escaped 61 times. These are short, single-seed training runs. Higher reward alone does not establish successful navigation.
+
 ### Choose a training batch
 
 ```sh
