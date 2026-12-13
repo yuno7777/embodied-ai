@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from .native_rollouts import DIM, Batch, NativeRollouts
+from .native_rollouts import DIM, Batch, NativeRollouts, feature_dim
 from .observation_encoder import NUM_DISCRETE_ACTIONS as ACTIONS
 
 
@@ -33,6 +33,7 @@ class TrainConfig:
     epochs: int = 3
     gamma: float = 0.99
     lr: float = 3e-4
+    physics: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -80,13 +81,15 @@ def _save(path: Path, payload: dict[str, Any]) -> None:
 class Ring:
     """Uniform replay kept on the CPU. Save only initialized rows in physical order."""
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, dim: int = DIM):
+        self.dim = dim
         self.capacity = capacity
         self.size = self.ptr = 0
         self._sample: np.ndarray | None = None
-        self.rows = np.empty((capacity, 2 * DIM + ACTIONS + 3), dtype=np.float32)
+        self.rows = np.empty((capacity, 2 * dim + ACTIONS + 3), dtype=np.float32)
 
     def append(self, old: Batch, actions: np.ndarray, new: Batch) -> None:
+        dim = self.dim
         n = len(actions)
         if n > self.capacity:
             raise ValueError("tick exceeds replay capacity")
@@ -97,9 +100,9 @@ class Ring:
             count = min(n - start, self.capacity - pos)
             rows = self.rows[pos : pos + count]
             src = slice(start, start + count)
-            rows[:, :DIM] = old.features[src]
-            rows[:, DIM : 2 * DIM] = new.features[src]
-            rows[:, 2 * DIM : -3] = new.masks[src]
+            rows[:, :dim] = old.features[src]
+            rows[:, dim : 2 * dim] = new.features[src]
+            rows[:, 2 * dim : -3] = new.masks[src]
             rows[:, -3] = actions[src]
             rows[:, -2] = new.rewards[src]
             rows[:, -1] = new.terminated[src]
@@ -144,6 +147,17 @@ def _gae(torch: Any, rewards: Any, values: Any, next_values: Any, terminal: Any,
     return adv
 
 
+def policy_network(cfg: TrainConfig) -> Any:
+    nn = _torch().nn
+    return nn.Sequential(
+        nn.Linear(feature_dim(cfg.physics), 128),
+        nn.ReLU(),
+        nn.Linear(128, 128),
+        nn.ReLU(),
+        nn.Linear(128, ACTIONS + int(cfg.algorithm == "ppo")),
+    )
+
+
 class Learner:
     def __init__(self, cfg: TrainConfig):
         torch = _torch()
@@ -164,22 +178,15 @@ class Learner:
             torch.cuda.reset_peak_memory_stats()
         self.rng = np.random.default_rng(cfg.seed)
         torch.manual_seed(cfg.seed)
-        nn = torch.nn
-
-        def network() -> Any:
-            return nn.Sequential(
-                nn.Linear(DIM, 128), nn.ReLU(), nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, ACTIONS + int(cfg.algorithm == "ppo"))
-            ).to(self.device)
-
-        self.model = network()
+        self.model = policy_network(cfg).to(self.device)
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.lr)
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.precision == "fp16")
         self.target: Any = None
         self.replay = None
         if cfg.algorithm == "dqn":
-            self.target = network().requires_grad_(False)
+            self.target = policy_network(cfg).to(self.device).requires_grad_(False)
             self.target.load_state_dict(self.model.state_dict())
-            self.replay = Ring(cfg.capacity)
+            self.replay = Ring(cfg.capacity, feature_dim(cfg.physics))
         # Keep replay on host. Limit automatic minibatches using a conservative
         # working-set estimate for this fixed MLP, leaving room for other processes.
         self.batch = cfg.batch or 64
@@ -227,7 +234,8 @@ class Learner:
         env.step_async(actions)
         if replay.size >= self.batch:
             data = self.tensor(replay.sample(self.rng, self.batch))
-            states, successors, masks = data[:, :DIM], data[:, DIM : 2 * DIM], data[:, 2 * DIM : -3]
+            dim = replay.dim
+            states, successors, masks = data[:, :dim], data[:, dim : 2 * dim], data[:, 2 * dim : -3]
             with t.no_grad():
                 best = _masked(self.forward(successors), masks).argmax(1, keepdim=True)
                 q_next = self.forward(successors, target=True).gather(1, best).squeeze(1)
@@ -328,7 +336,7 @@ class Learner:
         saved = t.load(path, weights_only=True, map_location="cpu")
         if (
             saved["version"] != 1
-            or saved["config"] != asdict(self.cfg)
+            or {"physics": False, **saved["config"]} != asdict(self.cfg)
             or (saved["device"], saved["precision"]) != (self.device, self.precision)
         ):
             raise ValueError("resume requires the same training configuration, device and precision")
@@ -357,7 +365,7 @@ def train(
     if steps < 1 or steps % unit or save_every < 0 or (save_every and checkpoint is None):
         raise ValueError(f"steps must be a positive multiple of {unit}, periodic saving requires a checkpoint")
     learner = Learner(cfg)
-    with NativeRollouts(cfg.envs, workers=cfg.workers, distributed=cfg.distributed) as env:
+    with NativeRollouts(cfg.envs, workers=cfg.workers, distributed=cfg.distributed, physics=cfg.physics) as env:
         obs = learner.restore(resume, env) if resume else env.reset([((cfg.seed + i) % 8000, []) for i in range(cfg.envs)])
         start_steps = learner.steps
         start_updates = learner.updates
@@ -378,6 +386,8 @@ def train(
         elapsed = time.perf_counter() - started
     return dict(
         algorithm=cfg.algorithm,
+        physics=cfg.physics,
+        feature_dim=feature_dim(cfg.physics),
         torch_threads=learner.torch.get_num_threads(),
         device=learner.device,
         amp=learner.precision,
@@ -400,6 +410,7 @@ def main() -> None:
     for name in ("envs", "workers", "seed", "batch", "capacity", "horizon", "epochs"):
         parser.add_argument("--" + name, type=int, default=getattr(TrainConfig, name))
     parser.add_argument("--threads", type=int, help="PyTorch CPU threads (default 1 unless OMP_NUM_THREADS or MKL_NUM_THREADS is set)")
+    parser.add_argument("--physics", action="store_true", help="train with terrain, momentum and weather sensors")
     parser.add_argument("--distributed", action="store_true", help="use torchrun with one learner and one or more Gloo workers")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--save-every", type=int, default=0)
@@ -423,7 +434,7 @@ def main() -> None:
                 args["workers"] = dist.get_world_size() - 1
                 cfg = TrainConfig(**args)
                 if dist.get_rank() != 0:
-                    serve(cfg.envs // cfg.workers)
+                    serve(cfg.envs // cfg.workers, cfg.physics)
                     return
                 result = train(cfg, **opts)
                 stop_workers(cfg.workers)

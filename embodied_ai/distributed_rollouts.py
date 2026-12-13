@@ -10,7 +10,8 @@ from typing import Any
 
 import numpy as np
 
-from .native_rollouts import MASK_END, _new_env
+from .native_rollouts import DIM, _new_env
+from .observation_encoder import NUM_DISCRETE_ACTIONS
 
 _STOP, _STEP, _RESET, _STATE = range(4)
 
@@ -36,7 +37,7 @@ def _unpack(data: list[int]) -> list[tuple[int, list[int]]]:
     return result
 
 
-def request(rank: int, width: int, method: str, args: tuple[Any, ...]) -> Any:
+def request(rank: int, width: int, method: str, args: tuple[Any, ...], dim: int = DIM) -> Any:
     import torch
     import torch.distributed as dist
 
@@ -59,16 +60,16 @@ def request(rank: int, width: int, method: str, args: tuple[Any, ...]) -> Any:
         return _unpack(payload.tolist())
     else:
         raise ValueError("invalid rollout request")
-    output = torch.empty((count, MASK_END + 3), dtype=torch.float32)
+    output = torch.empty((count, dim + NUM_DISCRETE_ACTIONS + 3), dtype=torch.float32)
     dist.recv(output, src=rank)
     return output.numpy()
 
 
-def serve(width: int) -> None:
+def serve(width: int, physics: bool = False) -> None:
     import torch
     import torch.distributed as dist
 
-    env = _new_env(width, "normal")
+    env = _new_env(width, "normal", physics)
     while True:
         header = torch.empty(3, dtype=torch.int64)
         dist.recv(header, src=0)

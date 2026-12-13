@@ -14,6 +14,29 @@ from .observation_encoder import NUM_DISCRETE_ACTIONS, ObservationEncoder
 
 DIM = ObservationEncoder().feature_dim
 MASK_END = DIM + NUM_DISCRETE_ACTIONS
+MOTION_FEATURES = (
+    "offset_x",
+    "offset_y",
+    "velocity_x",
+    "velocity_y",
+    "stone",
+    "mud",
+    "ice",
+    "contact",
+    "north",
+    "south",
+    "east",
+    "west",
+    "rain",
+    "night",
+    "vision",
+)
+
+
+def feature_dim(physics: bool) -> int:
+    return DIM + (len(MOTION_FEATURES) if physics else 0)
+
+
 Trace = tuple[int, list[int]]
 
 
@@ -26,17 +49,23 @@ class Batch:
     truncated: np.ndarray
 
     @classmethod
-    def unpack(cls, rows: np.ndarray) -> Self:
-        if rows.shape[1] != MASK_END + 3:
+    def unpack(cls, rows: np.ndarray, dim: int = DIM) -> Self:
+        end = dim + NUM_DISCRETE_ACTIONS
+        if rows.ndim != 2 or rows.shape[1] != end + 3:
             raise ValueError("native encoder layout mismatch, rebuild sim_py")
-        return cls(rows[:, :DIM], rows[:, DIM:MASK_END], rows[:, -3], rows[:, -2].astype(bool), rows[:, -1].astype(bool))
+        return cls(rows[:, :dim], rows[:, dim:end], rows[:, -3], rows[:, -2].astype(bool), rows[:, -1].astype(bool))
 
 
-def _new_env(size: int, mode: str) -> Any:
+def _new_env(size: int, mode: str, physics: bool = False) -> Any:
     try:
         from sim_py import PyEncodedVecEnv
     except ImportError as exc:
         raise RuntimeError("build sim_py 0.3 with maturin develop --release in rust/crates/sim-py") from exc
+    if physics:
+        try:
+            return PyEncodedVecEnv(size, mode, physics=True)
+        except TypeError as exc:
+            raise RuntimeError("rebuild sim_py with python bootstrap.py --native for physics training") from exc
     return PyEncodedVecEnv(size, mode)
 
 
@@ -44,10 +73,10 @@ def _new_env(size: int, mode: str) -> Any:
 _worker_env: Any = None
 
 
-def _start_worker(size: int, mode: str, workers: int) -> None:
+def _start_worker(size: int, mode: str, workers: int, physics: bool) -> None:
     global _worker_env
     os.environ.setdefault("RAYON_NUM_THREADS", str(max(1, (os.cpu_count() or 1) // workers)))
-    _worker_env = _new_env(size, mode)
+    _worker_env = _new_env(size, mode, physics)
 
 
 def _worker_call(method: str, args: tuple[Any, ...]) -> Any:
@@ -61,20 +90,26 @@ class NativeRollouts:
     fresh policy inputs separately, so bootstrapping never uses a reset state.
     """
 
-    def __init__(self, num_envs: int, mode: str = "normal", workers: int = 1, *, distributed: bool = False):
+    def __init__(self, num_envs: int, mode: str = "normal", workers: int = 1, *, distributed: bool = False, physics: bool = False):
         if not 1 <= workers <= num_envs or num_envs % workers:
             raise ValueError("workers must divide num_envs and be positive")
+        if physics and mode != "normal":
+            raise ValueError("physics requires normal observations")
+        self.dim = feature_dim(physics)
         self.size = num_envs
         self.width = num_envs // workers
         self.workers = workers
         if distributed and mode != "normal":
             raise ValueError("torchrun workers currently use normal observation mode")
         self._remote = ThreadPoolExecutor(workers) if distributed else None
-        self._env = _new_env(num_envs, mode) if workers == 1 and not distributed else None
+        self._env = _new_env(num_envs, mode, physics) if workers == 1 and not distributed else None
         self._pools = (
             [
                 ProcessPoolExecutor(
-                    1, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker, initargs=(self.width, mode, workers)
+                    1,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_start_worker,
+                    initargs=(self.width, mode, workers, physics),
                 )
                 for _ in range(workers)
             ]
@@ -90,7 +125,7 @@ class NativeRollouts:
         if self._remote is not None:
             from .distributed_rollouts import request
 
-            return self._remote.submit(request, worker + 1, self.width, method, args)
+            return self._remote.submit(request, worker + 1, self.width, method, args, self.dim)
         if self._thread is not None:
             return self._thread.submit(getattr(self._env, method), *args)
         return self._pools[worker].submit(_worker_call, method, args)
@@ -108,10 +143,9 @@ class NativeRollouts:
         self._last = self._collect(jobs)
         return self._last
 
-    @staticmethod
-    def _collect(jobs: list[Future]) -> Batch:
+    def _collect(self, jobs: list[Future]) -> Batch:
         rows = [job.result() for job in jobs]
-        return Batch.unpack(rows[0] if len(rows) == 1 else np.concatenate(rows))
+        return Batch.unpack(rows[0] if len(rows) == 1 else np.concatenate(rows), self.dim)
 
     def state(self) -> list[Trace]:
         self._idle()
@@ -155,7 +189,7 @@ class NativeRollouts:
                 jobs.append((idx, self._call(worker, "reset", (idx % self.width).tolist(), [(int(self._seeds[i]), []) for i in idx])))
         obs, masks = batch.features.copy(), batch.masks.copy()
         for idx, job in jobs:
-            fresh = Batch.unpack(job.result())
+            fresh = Batch.unpack(job.result(), self.dim)
             obs[idx], masks[idx] = fresh.features, fresh.masks
         self._last = Batch(obs, masks, np.zeros_like(batch.rewards), np.zeros_like(batch.terminated), np.zeros_like(batch.truncated))
         return self._last
