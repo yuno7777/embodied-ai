@@ -7,9 +7,10 @@ import hashlib
 import json
 import math
 import platform
+from collections import Counter
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from time import perf_counter, perf_counter_ns
 from typing import Any
 
 from . import recurrent_physics as rp
@@ -75,6 +76,47 @@ def benchmark(path: Path, count: int, lanes: int, repeats: int, device: str) -> 
     )
 
 
+def profile(path: Path, count: int, lanes: int, device: str, dynamics: Path | None = None) -> dict[str, Any]:
+    """Time a separate pass so instrumentation cannot skew the throughput gate."""
+    from . import latent_dynamics as ld
+
+    def report(timers: Counter[str], start: int, ticks: int) -> dict[str, Any]:
+        elapsed = perf_counter_ns() - start
+        return dict(
+            ticks=ticks,
+            total_seconds=elapsed / 1e9,
+            other_seconds=(elapsed - sum(timers.values())) / 1e9,
+            stage_seconds={key: value / 1e9 for key, value in timers.items()},
+        )
+
+    actor = rp.load(path)
+    timers: Counter[str] = Counter()
+    start = perf_counter_ns()
+    ticks = 0
+    for level in rp.LEVELS:
+        evaluation = rp.evaluate(actor, level, count, lanes=lanes, device=device, timings=timers)
+        ticks += sum(row["ticks"] for row in evaluation["episodes"])
+    result: dict[str, Any] = {"batched": report(timers, start, ticks)}
+    if dynamics is not None:
+        actor, model = ld.load(path, dynamics)
+        timers = Counter(planning=0)
+        ticks = searches = 0
+        start = perf_counter_ns()
+        for level in rp.LEVELS:
+            env = rp.environment(level)
+            for seed in range(8000, 8000 + count):
+                row = ld.rollout(actor, model, env, seed, 4, 12, 0.8, timings=timers)
+                ticks += row["ticks"]
+                searches += row["searches"]
+        result["adaptive_cpu"] = dict(**report(timers, start, ticks), searches=searches, model_sha256=ld.digest(dynamics))
+    if platform.system() in ("Linux", "Darwin"):
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        result["process_peak_rss_bytes"] = rss * (1024 if platform.system() == "Linux" else 1)
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
@@ -83,13 +125,19 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--device", choices=("cpu", "auto", "cuda"), default="cpu")
     parser.add_argument("--min-speedup", type=float, default=0.0)
+    parser.add_argument("--profile", action="store_true", help="measure stage costs in a separate pass")
+    parser.add_argument("--dynamics", type=Path, help="also profile adaptive CPU search using this dynamics checkpoint")
     args = vars(parser.parse_args())
+    dynamics = args.pop("dynamics")
+    profiling = args.pop("profile") or dynamics is not None
     threshold = args.pop("min_speedup")
     if not math.isfinite(threshold) or threshold < 0:
         parser.error("use a finite nonnegative speedup threshold")
     try:
         _torch().set_num_threads(1)
         report = benchmark(**args)
+        if profiling:
+            report["profile"] = profile(args["path"], args["count"], args["lanes"], report["device"], dynamics)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2))

@@ -77,3 +77,18 @@ Both commands accept `--device auto` for CUDA inference when available and CPU o
 The benchmark checks every action against one CPU lane on validation worlds before timing. It alternates execution order and checks the aggregate and episode reports on every repeat. Times include environment creation, stepping and inference. Checkpoint loading and the full warmup are excluded. Use `--min-speedup 2` on a consistent host to fail below a 2× median throughput ratio. Omit that option on shared CI machines.
 
 On Linux x86-64 with Python 3.12.16, PyTorch 2.9.1 CPU and one Torch thread, the seed 7 policy completed 22,664 ticks across 256 worlds with 233 escapes. Five repeats produced a median 6,070 ticks/s on one lane and 37,129 ticks/s with 32 lanes (6.12×). All validation actions matched. This measures recurrent evaluation only. CUDA throughput is unverified.
+
+### Native batch stepping and stage timings
+
+Rebuild with `python bootstrap.py --native --ml` after updating. The evaluator now submits one action array for all active worlds. It refills finished slots before removing terminal lanes in order. Batches of up to 64 active worlds step serially inside Rust to avoid worker dispatch overhead. Larger batches use Rayon. Other simulator callers keep the existing threading default.
+
+```sh
+embodied benchmark-recurrent actor.pt --lanes 32 --count 64 --repeats 3 --profile
+embodied benchmark-recurrent actor.pt --lanes 32 --count 64 --repeats 3 --dynamics model-7.pt
+```
+
+Profiling adds a separate untimed-for-throughput pass. Simulation covers environment steps. Inference includes dispatch and fetching the actions. Other time includes resets, input preparation and accounting. The second command also measures the CPU adaptive controller at depth 4, patience 12 and confidence 0.8, including the time spent scoring candidate moves. It runs one world at a time and may take different actions. Linux and macOS report peak resident bytes across the entire process, including earlier benchmark passes.
+
+On the same 256 validation worlds with the seed 7 actor, 32 lanes and six Rayon workers, five alternating CPU runs gave a median 0.552 s on the previous Python stepping loop and 0.452 s with native batching. All 22,664 actions matched in the trace check. A separate three-repeat run measured 6,983 scalar and 48,103 batched ticks/s. These are local measurements and depend on host load.
+
+In a separate instrumented pass, batched inference took 0.344 s and simulation 0.209 s. Adaptive evaluation took 5.03 s including 3.62 s for inference and 0.38 s for 554 searches. Peak process RSS was 237 MiB.
