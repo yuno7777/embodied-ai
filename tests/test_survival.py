@@ -190,3 +190,70 @@ def test_detour_requires_public_water_and_respects_action_masks():
         assert sv.toward_water(memory, x, 5, observe) == 0
     assert sv.toward_water(memory, x, 5, unexpected) == 5
     assert memory.detours == [1, 3, 5]
+
+
+def test_visible_key_priority_only_overrides_eligible_decisions():
+    memory = sv.Progress()
+    x = np.zeros(sv.rp.WIDTH)
+    x[10 + 147 + 24 + 1] = 1
+
+    def unexpected():
+        pytest.fail("unexpected observation request")
+
+    def item(name):
+        return '{"visible_cells":[{"relative_position":{"x":1,"y":0},"entities":[{"type":"item","id":"' + name + '"}]}]}'
+
+    assert sv.toward_key(memory, x, 5, unexpected) == 5
+    x[sv.rp.DIM + 2] = 1
+    assert sv.toward_key(memory, x, 5, lambda: item("water")) == 5
+    for slot in (2, 6, 7, 8):
+        assert sv.toward_key(memory, x, slot, unexpected) == slot
+    memory.decisions = 1
+    assert sv.toward_key(memory, x, 5, lambda: item("service_key")) == 2
+    x[sv.rp.DIM + 7] = 1
+    for tick in range(2, 13):
+        memory.decisions = tick
+        assert sv.toward_key(memory, x, 5, unexpected) == 7
+    assert sv.toward_key(memory, x, 5, unexpected) == 5
+    assert memory.key_changes == list(range(1, 13))
+
+
+@pytest.mark.parametrize("water", [False, True])
+def test_key_priority_keeps_the_same_budget_and_water_rule(monkeypatch, water):
+    model = sv.rp.build()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        model["policy"].bias[5] = 1
+    monkeypatch.setattr(sv, "HOLDOUTS", ("wide",))
+    result = sv.compare(model, holdout=True, count=3, offset=11, lanes=2, water=water, keys=True)
+    assert result["refill"] is result["refill_tick"] is None
+    pair = result["pairs"][1]
+    assert pair["baseline"]["seed"] == 8012
+    assert pair["baseline"]["pickups"] == []
+    assert pair["extended"]["key_changes"][:3] == [1, 2, 3]
+    assert pair["extended"]["pickups"][0] == 3
+    for row in pair.values():
+        if isinstance(row, dict):
+            assert ("water_ticks" in row) == water
+    assert result["milestones"]["first_key"]["matched"] == 0
+    assert result["milestones"]["second_door"]["median_tick_delta"] is None
+
+
+def test_milestone_counts_missing_outcomes_without_imputing_ticks():
+    pairs = [
+        dict(baseline=dict(opens=a), extended=dict(opens=b))
+        for a, b in [
+            ([1, 20], [1, 12]),
+            ([1, 8], [1, 10]),
+            ([1, 14], []),
+            ([], [2, 6]),
+            ([], [1, 9]),
+        ]
+    ]
+    assert sv.milestone(pairs, "opens", 1) == dict(
+        baseline_reached=3, extended_reached=4, matched=2, earlier=1, later=1, median_tick_delta=-3
+    )
+    for options in (dict(refill=50), dict(water=True, detour=True)):
+        with pytest.raises(ValueError, match="key priority"):
+            sv.compare(None, keys=True, **options)
