@@ -50,3 +50,25 @@ Three models trained on the same 60,753 transitions for 16 epochs. These are mea
 | 27 | 952 | 955 | 11 | 8 | +0.29 (−0.68 to +1.27) |
 
 Each row covers the same 1,024 paired worlds. Every interval includes zero. The default remains the greedy GRU. Before changing that default, compare the controller with a visits-only heuristic and evaluate the cost of planning on fresh worlds. The four-step drop in action availability accuracy also warrants testing multi-step training.
+
+## Multi-step training and adaptive search
+
+```sh
+embodied dynamics train actor.pt multi.pt --seed 7 --horizon 4
+embodied dynamics forecast actor.pt multi.pt --count 16 --horizon 4
+embodied dynamics compare actor.pt multi.pt --partition test --offset 512 --count 256 --min-confidence 0.8
+```
+
+Training defaults to one step. With a higher cap (up to eight), epoch one uses a single step and each epoch adds one step until the cap. Each update starts from real states, replays recorded actions on predicted states and drops trajectories immediately after scoring their terminal target. Discrete crossings and action masks use hard predictions with straight-through gradients. Multi-step training holds the transition table on the selected device and performs more work per update.
+
+Search defaults to a fixed horizon. A positive minimum confidence stops all candidates before the first step where any candidate's most likely crossing class has probability below the threshold. A rejected first step keeps the GRU action. The per-episode depths histogram counts accepted steps per search, including zero for fallback. These probabilities are uncalibrated and cover crossing direction only. A rejected prediction still costs a model call.
+
+For seed 7, using the same 60,753 transitions and 16 epochs, four-step validation crossing accuracy rose from 80.4% to 87.4%, exact mask accuracy from 49.5% to 58.8%, and clipped reward MAE fell from 0.125 to 0.069. On 256 validation worlds, greedy, fixed and adaptive search respectively produced 233, 231 and 236 escapes. We froze the threshold at 0.8 before testing on seeds 9512–9767.
+
+| Controller | Escapes / 1,024 | Changes to GRU actions | Difference vs GRU in percentage points (95% interval) |
+| --- | ---: | ---: | ---: |
+| GRU | 960 | 0 | Reference |
+| Fixed depth 4 | 951 | 428 | −0.88 (−2.05 to +0.20) |
+| Adaptive up to 4 | 959 | 184 | −0.10 (−0.98 to +0.78) |
+
+The adaptive controller fell back immediately in 551 of 2,065 searches. Neither controller demonstrated an improvement over the GRU. These are paired observations from one model seed. Keep both options experimental.
