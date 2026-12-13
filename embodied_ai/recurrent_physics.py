@@ -116,6 +116,7 @@ def evaluate(
     lanes: int = 1,
     device: str = "cpu",
     trace: bool = False,
+    terminal_sensors: bool = False,
     timings: Counter[str] | None = None,
     offset: int = 0,
     controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
@@ -195,6 +196,11 @@ def evaluate(
             reasons = env.terminal_reasons()
             for i in done:
                 episodes[active[i]]["outcome"] = reasons[i]
+                if terminal_sensors:
+                    episodes[active[i]]["resources"] = {
+                        key: round(float(value) * 100)
+                        for key, value in zip(("health", "energy", "hydration"), rows[i, :3], strict=True)
+                    }
             refill = done[: count - pending]
             if refill:
                 for i in refill:

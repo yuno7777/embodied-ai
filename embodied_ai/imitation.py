@@ -15,6 +15,7 @@ from .navigation import NavigationMap, Point, neighbors
 from .train_native import ACTIONS, TrainConfig, _masked, _save, _torch, policy_network
 
 LEVELS = ("default", "service", "vault", "cycling")
+HOLDOUTS = ("wide", "five-room")
 FORMAT = "physics-clone-v1"
 DIM = feature_dim(True)
 
@@ -29,9 +30,23 @@ def environment(level: str, key_actions: bool = True, *, lanes: int = 1) -> Any:
     except ImportError as exc:
         raise RuntimeError("install sim_py with python bootstrap.py --native") from exc
 
-    if level not in LEVELS:
+    cfg: dict[str, Any] | None
+    if level in HOLDOUTS:
+        rooms = 5 if level == "five-room" else 4
+        cfg = dict(
+            challenge("cycling") or {},
+            min_width=19,
+            max_width=23,
+            min_height=11,
+            max_height=13,
+            min_rooms=rooms,
+            max_rooms=rooms,
+            max_attempts=64,
+        )
+    elif level in LEVELS:
+        cfg = challenge(level)
+    else:
         raise ValueError("unknown level")
-    cfg = challenge(level)
     try:
         return PyEncodedVecEnv(lanes, generator_config_json=json.dumps(cfg) if cfg else None, physics=True, key_actions=key_actions)
     except TypeError as exc:
