@@ -176,3 +176,40 @@ def test_episode_memory_keeps_odometry_local():
     a.observe(features, 6)
     assert a.stalled == 0
     assert b.position == (0, 0) and b.visits == {(0, 0): 1}
+
+
+def test_reliability_uses_mask_head_and_excludes_terminal_and_forced_wait():
+    output = torch.zeros(2, ld.STATE + 23)
+    target = torch.zeros(2, ld.STATE)
+    target[0, -ld.ACTIONS :] = 1
+    output[0, ld.STATE - ld.ACTIONS : ld.STATE] = 100
+    output[0, ld.STATE - ld.ACTIONS + 5] = -100
+    output[:, ld.STATE + 1 :] = -100
+    output[0, ld.CROSS] = 100
+    output[1, ld.CROSS + 1] = 100
+    live = torch.tensor([True, False])
+    metrics = ld.reliability(output, torch.tensor([0, 0]), target, live)
+    assert metrics["mask_samples"] == ld.ACTIONS - 1
+    assert metrics["mask_brier"] == metrics["mask_ece"] == 0
+    assert metrics["confident_samples"] == 2
+    assert metrics["confident_accuracy"] == metrics["crossing_ece"] == 0.5
+    empty = ld.reliability(torch.zeros_like(output), torch.tensor([0, 0]), target, torch.zeros_like(live))
+    assert empty["confident_samples"] == empty["mask_samples"] == 0
+    assert empty["confident_accuracy"] is empty["mask_ece"] is empty["mask_brier"] is None
+
+
+def test_calibration_is_weighted_and_includes_boundary_probabilities():
+    probabilities = torch.tensor([0.0, 0.51, 0.59, 1.0])
+    outcomes = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    assert ld.calibration_error(probabilities, outcomes) == pytest.approx(1.1 / 4)
+    with pytest.raises(ValueError, match="probability"):
+        ld.calibration_error(torch.tensor([float("nan")]), torch.ones(1))
+
+
+def test_forecast_rejects_missing_or_early_episode_boundaries():
+    trajectory = np.zeros((3, 2 * ld.STATE + 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="terminal"):
+        ld.forecast(None, [trajectory], 2)
+    trajectory[1:, ld.STATE + 2] = 1
+    with pytest.raises(ValueError, match="terminal"):
+        ld.forecast(None, [trajectory], 2)

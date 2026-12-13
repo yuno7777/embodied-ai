@@ -162,12 +162,18 @@ def sequence_loss(model: Any, rows: Any, indices: Any, horizon: int) -> Any:
     return total / count
 
 
+def validate_trajectories(episodes: list[np.ndarray]) -> None:
+    if not episodes or any(
+        e.ndim != 2 or e.shape[1] != 2 * STATE + 3 or not len(e) or e[-1, STATE + 2] != 1 or e[:-1, STATE + 2].any() for e in episodes
+    ):
+        raise ValueError("each trajectory must end with exactly one terminal row")
+
+
 def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str, horizon: int = 1) -> tuple[Any, list[float]]:
     torch = _torch()
     if not 1 <= horizon <= 8:
         raise ValueError("use a horizon from 1 to 8")
-    if not data or any(not len(e) or e[-1, STATE + 2] != 1 or e[:-1, STATE + 2].any() for e in data):
-        raise ValueError("each trajectory must end with exactly one terminal row")
+    validate_trajectories(data)
     torch.manual_seed(seed)
     model = build().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
@@ -198,13 +204,48 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def calibration_error(probability: Any, observed: Any) -> float:
+    """Sample-weighted absolute reliability gap in ten equal-width bins."""
+    torch = _torch()
+    probability = probability.flatten().double()
+    observed = observed.flatten().double()
+    if probability.shape != observed.shape or not probability.numel():
+        raise ValueError("calibration requires matching, nonempty samples")
+    if not ((probability >= 0) & (probability <= 1)).all():
+        raise ValueError("invalid forecast probability")
+    bins = (probability * 10).long().clamp_max(9)
+    gaps = torch.bincount(bins, weights=probability - observed, minlength=10)
+    return float(gaps.abs().sum().item() / probability.numel())
+
+
+def reliability(output: Any, truth: Any, target: Any, live: Any) -> dict[str, Any]:
+    """Compare crossing confidence with correctness and mask probabilities with legality."""
+    probabilities = crossing_logits(output).softmax(1)
+    confidence, prediction = probabilities.max(1)
+    correct = (prediction == truth).float()
+    trusted = confidence >= 0.8
+    # The planner forces wait legal. Terminal states have no next decision.
+    columns = [i for i in range(ACTIONS) if i != 5]
+    masks = output[live, STATE - ACTIONS : STATE][:, columns].sigmoid()
+    actual = target[live, -ACTIONS:][:, columns]
+    return dict(
+        crossing_confidence=confidence.mean().item(),
+        crossing_ece=calibration_error(confidence, correct),
+        confident_samples=int(trusted.sum().item()),
+        confident_accuracy=correct[trusted].mean().item() if trusted.any() else None,
+        mask_samples=masks.numel(),
+        mask_brier=(masks - actual).square().mean().item() if masks.numel() else None,
+        mask_ece=calibration_error(masks, actual) if masks.numel() else None,
+    )
+
+
 def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[str, Any]]:
     """Replay recorded controls open-loop. Never cross an episode boundary."""
     if not 1 <= horizon <= 8:
         raise ValueError("use a horizon from 1 to 8")
     torch = _torch()
-    eligible = [e for e in episodes if len(e) >= horizon]
-    if not eligible:
+    validate_trajectories(episodes)
+    if not any(len(e) >= horizon for e in episodes):
         raise ValueError("no trajectory covers this horizon")
     # Keep all available starts. Remove each terminal row before continuing.
     rows = torch.from_numpy(np.concatenate(episodes))
@@ -220,7 +261,8 @@ def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[
                 starts = starts[live]
                 state = state[live]
             future = rows[indices]
-            state, reward, done = predict(model, state, future[:, STATE])
+            output = raw(model, state, future[:, STATE])
+            state, reward, done = decode(output)
             target = future[:, -STATE:]
             truth = crossing(target)
             y = future[:, STATE + 2]
@@ -239,6 +281,7 @@ def forecast(model: Any, episodes: list[np.ndarray], horizon: int) -> list[dict[
                     step_cost_mae=(-1 - r).abs().mean().item(),
                     terminal_brier=(done - y).square().mean().item(),
                     terminal_count=int(y.sum().item()),
+                    reliability=reliability(output, truth, target, y == 0),
                 )
             )
     return reports
