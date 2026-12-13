@@ -1,0 +1,33 @@
+# Survival and resource sensitivity
+
+Rebuild the native extension with `python bootstrap.py --native --ml`. Activate the environment and use a frozen [physics GRU](recurrent-physics.md). The command compares the standard simulator with a controlled change to the hydration budget.
+
+```sh
+embodied survival actor.pt --offset 64 --count 256 --refill 50
+embodied survival actor.pt --offset 64 --count 256 --refill 99 --holdout
+```
+
+Run both doses with and without `--holdout` to reproduce the seed 7 comparisons below. Each pair uses the same layout and validation seed. Immediately after the policy selects action 100, the experimental lane adds the chosen number of hydration units, capped at 100, then runs the usual step. The normal drain, damage, motion, time limits and rewards remain in effect. A reset or trace replay applies the intervention on the same tick. All standard training and evaluation commands retain the original budget.
+
+The report rejects different action prefixes through decision 100. Later observations and actions can differ because the policy sees its resources. This measures the effect of a simulator change with fixed weights. It cannot predict how well a policy would locate or use water on its own. The restricted policy has no item-use action.
+
+## Reading the report
+
+- Each episode includes terminal resources, outcome, truncation, ticks of confirmed pickups and door openings, and the number of dehydration damage events. Event information is read only after termination.
+- Movement counters use public sensors at decision time and therefore exclude the final transition. Idle ticks have no crossing or open/pickup attempt. A loop is three consecutive repetitions of a two-, four- or six-cell sequence between interaction attempts. Counting restarts after detection. This narrow definition misses longer detours.
+- Paired intervals resample 256 seed blocks 2,000 times with all layouts in each block. Each training seed reuses the evaluation worlds. Outcomes are conditional on that checkpoint.
+
+## CPU measurements
+
+Validation seeds 8064–8319, 32 lanes, uniform training. Familiar rows cover four layouts. Larger rows cover the [two held-out families](spatial-evaluation.md). The last two columns count outcomes in the modified simulator.
+
+| Training seed | Layouts | Units | Standard escapes | With refill | Deaths | Timeouts |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 7 | Familiar | 50 | 956 / 1,024 | 976 | 41 | 7 |
+| 7 | Familiar | 99 | 956 / 1,024 | 984 | 15 | 25 |
+| 7 | Larger | 50 | 84 / 512 | 307 | 205 | 0 |
+| 7 | Larger | 99 | 84 / 512 | 448 | 64 | 0 |
+| 17 | Larger | 99 | 31 / 512 | 394 | 118 | 0 |
+| 27 | Larger | 99 | 32 / 512 | 343 | 169 | 0 |
+
+On larger layouts the seed 7 change with 99 units was +71.09 percentage points (95% interval +66.99 to +75.20). The original 428 deaths included 213 with two pickups and two doors open, and 182 with three pickups and two doors open. Only one of the 512 original episodes met the short-loop criterion. The median second opening among agents that reached it happened at tick 83 for deaths and 61.5 for escapes. This association motivates testing earlier navigation decisions under the unchanged budget.

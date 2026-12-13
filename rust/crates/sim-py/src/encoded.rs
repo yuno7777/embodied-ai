@@ -179,10 +179,15 @@ struct Lane {
     key_actions: bool,
     choices: Choices,
     trace: Vec<u8>,
+    refill: u8,
 }
 
 impl Lane {
     fn advance(&mut self, slot: usize, row: &mut [f32]) {
+        // Apply after the policy chose action 100, including during trace replay.
+        if self.refill > 0 && self.env.step == 99 {
+            self.env.agent.hydration = (self.env.agent.hydration + i32::from(self.refill)).min(100);
+        }
         let action = self.choices[slot].take().expect("validated action");
         let width = row.len();
         let (observation, reward) = match &mut self.motion {
@@ -218,6 +223,7 @@ pub struct PyEncodedVecEnv {
     physics: bool,
     key_actions: bool,
     rewards: RewardConfig,
+    refill: u8,
     lanes: Vec<Lane>,
     size: usize,
 }
@@ -252,6 +258,7 @@ impl PyEncodedVecEnv {
             key_actions: self.key_actions,
             choices,
             trace: vec![],
+            refill: self.refill,
         };
         for &slot in trace {
             if !lane.valid(slot as usize) {
@@ -268,7 +275,7 @@ impl PyEncodedVecEnv {
 #[pymethods]
 impl PyEncodedVecEnv {
     #[new]
-    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false, key_actions=false))]
+    #[pyo3(signature=(num_envs, observation_mode="normal", generator_config_json=None, reward_config_json=None, physics=false, key_actions=false, *, evaluation_refill=0))]
     fn new(
         num_envs: usize,
         observation_mode: &str,
@@ -276,7 +283,13 @@ impl PyEncodedVecEnv {
         reward_config_json: Option<&str>,
         physics: bool,
         key_actions: bool,
+        evaluation_refill: u8,
     ) -> PyResult<Self> {
+        if evaluation_refill > 99 || (evaluation_refill > 0 && !(physics && key_actions)) {
+            return Err(PyValueError::new_err(
+                "use 0..99 refill units with key-action physics",
+            ));
+        }
         if num_envs == 0 {
             return Err(PyValueError::new_err("num_envs must be positive"));
         }
@@ -302,6 +315,7 @@ impl PyEncodedVecEnv {
             physics,
             key_actions,
             rewards,
+            refill: evaluation_refill,
             lanes: Vec::new(),
             size: num_envs,
         })
@@ -412,6 +426,27 @@ impl PyEncodedVecEnv {
             obs["motion"] = serde_json::json!(body.sensors(&lane.env));
         }
         Ok(obs.to_string())
+    }
+
+    /// Only expose completed-lane milestones, never a live policy input.
+    fn survival_events(&self, index: usize) -> PyResult<Vec<(String, u32)>> {
+        let lane = self
+            .lanes
+            .get(index)
+            .filter(|lane| lane.env.done)
+            .ok_or_else(|| PyValueError::new_err("expected a completed lane"))?;
+        Ok(lane
+            .env
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "ItemPickedUp" | "DoorOpened" | "DehydrationDamage"
+                )
+            })
+            .map(|e| (e.kind.clone(), e.step))
+            .collect())
     }
 
     // Evaluator metadata stays out of the numeric policy matrix.
