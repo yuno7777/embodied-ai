@@ -72,3 +72,16 @@ For seed 7, using the same 60,753 transitions and 16 epochs, four-step validatio
 | Adaptive up to 4 | 959 | 184 | −0.10 (−0.98 to +0.78) |
 
 The adaptive controller fell back immediately in 551 of 2,065 searches. Neither controller demonstrated an improvement over the GRU. These are paired observations from one model seed. Keep both options experimental.
+
+## Batched comparison
+
+Rebuild the native extension with `python bootstrap.py --native --ml`, then use the same actor and dynamics files for both runs.
+
+```sh
+embodied dynamics compare actor.pt model-7.pt --count 64 --min-confidence 0.8 --lanes 1
+embodied dynamics compare actor.pt model-7.pt --count 64 --min-confidence 0.8 --lanes 32
+```
+
+The default single lane retains the scalar reference. With 2–256 lanes the comparison batches the frozen GRU and native environment steps on CPU. Search runs only for stalled worlds, with a separate visit history and depth counts for each episode. Refilled slots start with empty recurrent state and the new episode's own position history. Output remains in seed order. The same options apply to fixed-depth search. Near-ties in floating point scores can change decisions across devices or batch sizes, so check the paired reports for each new checkpoint.
+
+On validation seeds 8000–8063 with all four layouts, the seed 7 GRU and multi-step model produced identical paired reports across three alternating CPU runs. Median comparison time excluding checkpoint loading was 8.06 s at one lane and 1.53 s at 32 lanes (5.25×). The adaptive trace check matched all 22,678 actions and depth histograms covering 554 searches. This measures both controllers together with one Torch thread and six Rayon workers.

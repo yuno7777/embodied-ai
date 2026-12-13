@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
@@ -116,12 +117,14 @@ def evaluate(
     device: str = "cpu",
     trace: bool = False,
     timings: Counter[str] | None = None,
+    offset: int = 0,
+    controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
 ) -> dict[str, Any]:
-    if partition not in ("validation", "test") or not 1 <= count <= 1000:
+    if partition not in ("validation", "test") or not 1 <= count <= 1000 or offset < 0 or count + offset > 1000:
         raise ValueError("select 1..1000 validation or test worlds")
     if not 1 <= lanes <= 256 or device not in ("cpu", "auto", "cuda"):
         raise ValueError("select 1..256 lanes and a supported device")
-    start = 8000 if partition == "validation" else 9000
+    start = (8000 if partition == "validation" else 9000) + offset
     torch = _torch()
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -159,6 +162,13 @@ def evaluate(
                 now = perf_counter_ns()
                 timings["inference"] += now - then
                 then = now
+            if controller is not None:
+                for i, episode_id in enumerate(active):
+                    slots[i] = controller(episode_id, x[i], hidden[0, i], scores[i], int(slots[i]), previous[i])
+                if timings is not None:
+                    now = perf_counter_ns()
+                    timings["planning"] += now - then
+                    then = now
             rows = env.step(slots, parallel=len(active) > 64) if lanes > 1 else env.step(slots)
             if timings is not None:
                 timings["simulation"] += perf_counter_ns() - then

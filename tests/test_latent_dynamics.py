@@ -136,3 +136,43 @@ def test_adaptive_search_uses_common_prefix_and_falls_back():
         ld.compare(None, None, min_confidence=float("nan"))
     with pytest.raises(ValueError, match="horizon"):
         ld.train(None, None, horizon=9)
+
+
+@pytest.mark.parametrize("confidence", [0.0, 0.8])
+def test_batched_search_preserves_traces_across_lane_reuse(confidence):
+    torch.manual_seed(7)
+    actor, model = ld.rp.build().eval(), ld.build().eval()
+    with torch.no_grad():
+        for param in actor.parameters():
+            param.zero_()
+        actor["policy"].bias[5] = 1
+    env = ld.environment("cycling")
+    expected = [ld.rollout(actor, model, env, seed, 2, 8, confidence, trace=True) for seed in range(8031, 8034)]
+    actual = ld.batch_rollout(actor, model, "cycling", 3, "validation", 31, 2, 2, 8, confidence, trace=True)
+    assert actual == expected
+    assert all(row["searches"] > 0 for row in actual)
+    assert all(len(row["trace"]) == row["ticks"] for row in actual)
+
+
+def test_batch_comparison_keeps_paired_seed_offsets(monkeypatch):
+    monkeypatch.setattr(ld, "LEVELS", ("default",))
+    actor, model = ld.rp.build().eval(), ld.build().eval()
+    args = dict(count=3, offset=997, partition="validation", patience=999)
+    assert ld.compare(actor, model, **args) == ld.compare(actor, model, lanes=2, **args)
+    for lanes in (0, 257):
+        with pytest.raises(ValueError, match="lanes"):
+            ld.compare(actor, model, lanes=lanes)
+
+
+def test_episode_memory_keeps_odometry_local():
+    a, b = ld.SearchMemory(), ld.SearchMemory()
+    features = np.zeros(ld.DIM)
+    features[-ld.MOTION + 8] = 1
+    a.observe(features, 0)
+    assert a.position == (0, -1) and a.stalled == 0
+    features.fill(0)
+    a.observe(features, 5)
+    assert a.stalled == 1 and a.visits[a.position] == 2
+    a.observe(features, 6)
+    assert a.stalled == 0
+    assert b.position == (0, 0) and b.visits == {(0, 0): 1}
