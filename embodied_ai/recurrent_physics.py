@@ -104,33 +104,82 @@ def fit(data: list[np.ndarray], epochs: int, batch: int, seed: int, device: str,
     return model.eval(), loss_history
 
 
-def evaluate(model: Any, level: str, count: int, partition: str = "validation", *, reset_memory: bool = False) -> dict[str, Any]:
+def evaluate(
+    model: Any,
+    level: str,
+    count: int,
+    partition: str = "validation",
+    *,
+    reset_memory: bool = False,
+    lanes: int = 1,
+    device: str = "cpu",
+    trace: bool = False,
+) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000:
         raise ValueError("select 1..1000 validation or test worlds")
+    if not 1 <= lanes <= 256 or device not in ("cpu", "auto", "cuda"):
+        raise ValueError("select 1..256 lanes and a supported device")
     start = 8000 if partition == "validation" else 9000
     torch = _torch()
-    env = environment(level)
-    model = model.cpu().eval()
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA unavailable, use auto or cpu")
+    lanes = min(lanes, count)
+    envs = [environment(level) for _ in range(lanes)]
+    model = model.to(device).eval()
     actions: Counter[int] = Counter()
-    episodes = []
+    episodes: list[dict[str, Any]] = [dict(seed=seed, ticks=0, repeats=0, reward=0) for seed in range(start, start + count)]
+    active = list(range(lanes))
+    pending = lanes
+    x = np.zeros((lanes, WIDTH), dtype=np.float32)
+    previous = [-1] * lanes
+
+    def reset(i: int) -> None:
+        seed = episodes[active[i]]["seed"]
+        x[i] = inputs(Batch.unpack(envs[i].reset([0], [(seed, [])]), DIM), None)
+        previous[i] = -1
+
     with torch.inference_mode():
-        for seed in range(start, start + count):
-            batch = Batch.unpack(env.reset([0], [(seed, [])]), DIM)
-            previous = hidden = None
-            ticks = reward = repeats = 0
-            while True:
-                x = torch.from_numpy(inputs(batch, previous)).view(1, 1, WIDTH)
-                scores, hidden = forward(model, x, None if reset_memory else hidden)
-                slot = int(scores.argmax(-1).item())
-                batch = Batch.unpack(env.step(np.array([slot], dtype=np.int64)), DIM)
-                ticks += 1
-                repeats += int(previous == slot)
-                previous = slot
+        for i in range(lanes):
+            reset(i)
+        hidden = None
+        while active:
+            scores, hidden = forward(model, torch.from_numpy(x[: len(active), None]).to(device), None if reset_memory else hidden)
+            slots = scores.argmax(-1).flatten().cpu().numpy()
+            finished = []
+            for i, episode_id in enumerate(active):
+                slot = int(slots[i])
+                row = episodes[episode_id]
+                batch = Batch.unpack(envs[i].step(slots[i : i + 1]), DIM)
+                row["ticks"] += 1
+                row["repeats"] += int(previous[i] == slot)
+                row["reward"] += int(batch.rewards[0])
+                if trace:
+                    row.setdefault("trace", []).append(slot)
                 actions[slot] += 1
-                reward += int(batch.rewards[0])
                 if batch.terminated[0] or batch.truncated[0]:
-                    episodes.append(dict(seed=seed, ticks=ticks, reward=reward, repeats=repeats, outcome=env.terminal_reasons()[0]))
+                    row["outcome"] = envs[i].terminal_reasons()[0]
+                    if pending < count:
+                        active[i] = pending
+                        pending += 1
+                        reset(i)
+                        hidden[:, i].zero_()
+                    else:
+                        finished.append(i)
+                else:
+                    previous[i] = slot
+                    x[i] = inputs(batch, slot)
+            # Compact only when draining. Keep each survivor's simulator and GRU state aligned.
+            if finished:
+                keep = [i for i in range(len(active)) if i not in finished]
+                if not keep:
                     break
+                active = [active[i] for i in keep]
+                envs = [envs[i] for i in keep]
+                previous = [previous[i] for i in keep]
+                x = x[keep]
+                hidden = hidden[:, keep].contiguous()
     wins = sum(e["outcome"] == "escaped" for e in episodes)
     return dict(
         level=level,
@@ -211,6 +260,8 @@ def main() -> None:
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("path", type=Path)
     evaluation.add_argument("--level", choices=(*LEVELS, "all"), default="all")
+    evaluation.add_argument("--lanes", type=int, default=1)
+    evaluation.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cpu")
     evaluation.add_argument("--count", type=int, default=64)
     evaluation.add_argument("--partition", choices=("validation", "test"), default="validation")
     evaluation.add_argument("--reset-memory", action="store_true", help="discard GRU state every tick for comparison")

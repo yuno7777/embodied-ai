@@ -6,9 +6,9 @@
 
 ## Next experiments
 
-1. Batch GRU inference across active environments. Verify per-seed action and outcome parity against single-lane evaluation, including uneven terminal times. Measure CPU ticks per second and peak memory.
-2. Add a repeatable performance benchmark with warmup, medians, environment metadata and optional regression thresholds. Separate simulation, policy inference and planning cost.
-3. Add optional CUDA policy batches with CPU fallback. Check memory bounds, transfers and CPU parity on supported hardware.
+1. Profile peak memory and per-stage costs for [batched GRU evaluation](recurrent-physics.md#parallel-policy-evaluation). The CPU benchmark reached 6.12× scalar throughput with matching actions.
+2. Extend the existing end-to-end regression benchmark to separate simulation, inference and planning cost.
+3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity. Investigate native batched stepping.
 4. Compare episode-local persistent spatial memory with visit counts alone. Check memory resets, odometry errors, and whether search helps beyond memory.
 5. Evaluate crossing confidence calibration, mask uncertainty and action changes on failures. Repeat with independent training seeds.
 6. Build reproducible unseen layout families with solvability checks. Separate training layouts from held-out generators.
