@@ -14,6 +14,7 @@ import numpy as np
 from . import recurrent_physics as rp
 from .imitation import DIM, HOLDOUTS, LEVELS
 from .latent_dynamics import SearchMemory, digest
+from .native_rollouts import MOTION_FEATURES
 from .navigation import Point, neighbors
 from .train_native import ACTIONS, _torch
 
@@ -82,15 +83,67 @@ class MapMemory(SearchMemory):
         return item if item is not None else frontier
 
 
-def evaluate(actor: Any, level: str, count: int, offset: int, lanes: int, mode: str, patience: int) -> list[dict[str, Any]]:
+def replay_contacts(env: Any, seed: int, trace: list[int], path: list[Point], contacts: list[int]) -> dict[str, Any]:
+    """Check the online position against replayed public motion at each decision."""
+    if not path or len(path) != len(trace) or path[0] != (0, 0):
+        raise ValueError("invalid decision history")
+    env.reset([0], [(seed, [])])
+    position = (0, 0)
+    crossed = []
+    observed = []
+    for tick, action in enumerate(trace, 1):
+        row = env.step(np.array([action], dtype=np.int64))[0]
+        if bool(row[-2] or row[-1]) != (tick == len(trace)):
+            raise RuntimeError(f"terminal mismatch at seed {seed}, tick {tick}")
+        motion = json.loads(env.public_observation(0))["motion"]
+        direction = motion["crossed"]
+        if direction is not None:
+            position = neighbors(position)[("north", "south", "east", "west").index(direction)]
+            crossed.append(tick)
+        if tick < len(trace):
+            if motion["contact"]:
+                observed.append(tick)
+            if position != path[tick]:
+                raise RuntimeError(f"odometry drift at seed {seed}, tick {tick}")
+    if observed != contacts:
+        raise RuntimeError(f"contact mismatch at seed {seed}")
+    delays = [next((t - c for t in crossed if t > c), None) for c in contacts]
+    return dict(ticks=contacts, ticks_to_crossing=delays, verified_decisions=len(path))
+
+
+def contact_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    episodes = [r for r in rows if r.get("contacts")]
+    delays = [d for r in episodes for d in r["contacts"]["ticks_to_crossing"]]
+    return dict(
+        episodes=len(episodes),
+        escaped=sum(r["outcome"] == "escaped" for r in episodes),
+        verified_decisions=sum(r["contacts"]["verified_decisions"] for r in episodes),
+        total=len(delays),
+        within_three=sum(d is not None and d <= 3 for d in delays),
+        never_crossed=sum(d is None for d in delays),
+    )
+
+
+def evaluate(
+    actor: Any, level: str, count: int, offset: int, lanes: int, mode: str, patience: int, *, audit_contacts: bool = False
+) -> list[dict[str, Any]]:
     if mode not in ("greedy", "visits", "spatial") or patience < 1:
         raise ValueError("select a valid controller and positive patience")
     memories = [MapMemory() for _ in range(count)]
+    paths: list[list[Point]] = [[] for _ in range(count)] if audit_contacts else []
+    contacts: list[list[int]] = [[] for _ in range(count)] if audit_contacts else []
+    contact_index = DIM - len(MOTION_FEATURES) + MOTION_FEATURES.index("contact")
 
     def control(index: int, x: np.ndarray, hidden: Any, scores: Any, slot: int, previous: int) -> int:
         memory = memories[index]
         if previous >= 0:
             memory.observe(x[:DIM], previous)
+        if audit_contacts:
+            if previous >= 0 and x[contact_index]:
+                contacts[index].append(len(paths[index]))
+            paths[index].append(memory.position)
+        if mode == "greedy":
+            return slot
         if mode == "spatial":
             memory.record(x)
         if memory.stalled < patience or slot in (6, 7):
@@ -112,20 +165,44 @@ def evaluate(actor: Any, level: str, count: int, offset: int, lanes: int, mode: 
         return int(selected)
 
     result = rp.evaluate(
-        actor, level, count, offset=offset, lanes=lanes, terminal_sensors=True, controller=None if mode == "greedy" else control
+        actor,
+        level,
+        count,
+        offset=offset,
+        lanes=lanes,
+        terminal_sensors=True,
+        trace=audit_contacts,
+        controller=control if audit_contacts or mode != "greedy" else None,
     )
     rows: list[dict[str, Any]] = result["episodes"]
     for row, memory in zip(rows, memories, strict=True):
         row.update(searches=memory.interventions, changes=memory.changes)
+    if audit_contacts:
+        env = rp.environment(level)
+        for row, path, hits in zip(rows, paths, contacts, strict=True):
+            trace = row.pop("trace")
+            row["contacts"] = replay_contacts(env, row["seed"], trace, path, hits) if hits else None
     return rows
 
 
-def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, patience: int = 12, holdout: bool = False) -> dict[str, Any]:
+def compare(
+    actor: Any,
+    *,
+    count: int = 64,
+    offset: int = 0,
+    lanes: int = 32,
+    patience: int = 12,
+    holdout: bool = False,
+    audit_contacts: bool = False,
+) -> dict[str, Any]:
     if not 1 <= count <= 1000 or offset < 0 or offset + count > 1000:
         raise ValueError("stay within the validation seed range")
     rows = []
     for level in HOLDOUTS if holdout else LEVELS:
-        runs = [evaluate(actor, level, count, offset, lanes, mode, patience) for mode in ("greedy", "visits", "spatial")]
+        runs = [
+            evaluate(actor, level, count, offset, lanes, mode, patience, audit_contacts=audit_contacts)
+            for mode in ("greedy", "visits", "spatial")
+        ]
         for greedy, visits, spatial in zip(*runs, strict=True):
             rows.append(dict(level=level, greedy=greedy, visits=visits, spatial=spatial))
     comparisons = {}
@@ -143,7 +220,10 @@ def compare(actor: Any, *, count: int = 64, offset: int = 0, lanes: int = 32, pa
             deaths_at_zero_hydration=sum(r["resources"]["hydration"] == 0 for r in dead),
             death_ticks=dict(Counter(r["ticks"] for r in dead)),
         )
-    return dict(comparisons=comparisons, failures=failures, episodes=rows)
+    result: dict[str, Any] = dict(comparisons=comparisons, failures=failures, episodes=rows)
+    if audit_contacts:
+        result["contacts"] = {mode: contact_summary([r[mode] for r in rows]) for mode in ("greedy", "visits", "spatial")}
+    return result
 
 
 def main() -> None:
@@ -152,6 +232,9 @@ def main() -> None:
     for name, default in (("count", 64), ("offset", 0), ("lanes", 32), ("patience", 12)):
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--holdout", action="store_true")
+    parser.add_argument(
+        "--audit-contacts", action="store_true", help="verify decision-time odometry and recovery after contact by independent replay"
+    )
     args = vars(parser.parse_args())
     path = args.pop("path")
     try:

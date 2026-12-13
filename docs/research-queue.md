@@ -6,10 +6,10 @@
 
 ## Next experiments
 
-1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Movement alone reproduced the gains. Inspect the routes of previously successful episodes lost after redirection.
+1. [Resource sensitivity](survival.md) identified a strong hydration constraint. [Visible key priority](survival.md#visible-key-priority) improved escapes on validation worlds. Movement alone reproduced the gains. [Delaying priority](survival.md#timing-the-first-key-redirect) cost 69 net escapes. Test whether turn direction or momentum predicts harmful early redirects.
 2. [Paired stepping](recurrent-physics.md#serial-and-parallel-native-stepping) found single-worker dispatch overhead. [Survival tracking](survival.md#survival-performance-checks) now has paired trace and performance checks. Repeat on additional host sizes before changing multi-worker dispatch.
 3. Validate the optional CUDA inference path on hardware. Measure transfers, memory bounds and action parity.
-4. Test recovery after collisions and compare memory drift against replayed public crossings.
+4. [Contact replay](spatial-evaluation.md#contact-recovery) found no drift and rapid recovery. Measure backtracking after key pickup on larger worlds.
 5. [Calibration](latent-dynamics.md#forecast-calibration) improved at depth four, but control did not. [Stalled forecasts](latent-dynamics.md#forecasts-when-exploration-stalls) still trail other starts. [First-search replay](latent-dynamics.md#replaying-the-first-search-decision) rescued at most two of five recoverable failures on a single seed. [Later trigger comparisons](latent-dynamics.md#comparing-later-triggers) found few rescues. Test whether the planner favors novelty over progress toward known keys.
 6. Keep wide and five-room generators outside training. The [public planner](recurrent-curriculum.md#public-planner-audit) escaped 15/256. [Third-key timing](recurrent-curriculum.md#time-after-the-second-door) suggests testing shorter final approaches on the same worlds.
 7. [Matched curriculum training](recurrent-curriculum.md) gave mixed results across three initializations. Only 5/1,024 demonstrations failed. Compare third-key search efficiency across actors before reweighting demonstrations.
