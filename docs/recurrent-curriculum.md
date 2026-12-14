@@ -67,3 +67,15 @@ Each entry is the median in ticks, followed by the number of episodes that compl
 | Wide | GRU 7 | 90 (123) | 36 (63) | 18 (17) |
 | Five-room | Planner | 63.5 (128) | 50 (77) | 37 (7) |
 | Five-room | GRU 7 | 72 (124) | 46.5 (72) | 27 (21) |
+
+### Matched third-key search
+
+On the same 8320–8575 validation worlds as the curriculum comparison, call `survival.run_arm(actor, level, 256, 320, 32, 0, audit_routes=True)` for each larger layout with each uniform and staged checkpoint. Match by layout and seed. The original 1,536 world pairs reproduced ticks, rewards, resources and outcomes. For episodes with three pickups, subtract `opens[1]` from `pickups[2]` in each arm. Compare these durations only when both controllers reached the third key.
+
+| Training seed | Second door uniform / staged | Third pickup uniform / staged | Matched | Staged faster / slower | Median delta in ticks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 487 / 480 | 271 / 251 | 221 | 55 / 35 | 0 |
+| 17 | 458 / 467 | 199 / 251 | 178 | 52 / 29 | 0 |
+| 27 | 452 / 452 | 194 / 191 | 149 | 28 / 44 | 0 |
+
+Seed 17 gained 52 third pickups while seeds 7 and 27 lost 20 and three. Matching on success omits the worlds where only one controller located the key. Keep uniform training and inspect first visibility and collection separately before changing the training weights.
