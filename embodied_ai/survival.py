@@ -110,6 +110,41 @@ def adjacent_item(x: Any, slot: int, observation: Callable[[], str], matches: Ca
     return slot
 
 
+def exit_distance(x: Any, observation: Callable[[], str]) -> int | None:
+    """Resolve item IDs only when the public item grid is nonempty."""
+    start = 10 + 3 * 49
+    if not x[start : start + 49].any():
+        return None
+    for cell in json.loads(observation())["visible_cells"]:
+        if any(e["type"] == "item" and e["id"] == "exit_key" for e in cell["entities"]):
+            pos = cell["relative_position"]
+            return abs(pos["x"]) + abs(pos["y"])
+    return None
+
+
+def exit_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Split first visibility from confirmed collection on three-key layouts."""
+    seen = [r for r in rows if r["exit_seen"] is not None]
+    missed = [r for r in seen if len(r["pickups"]) < 3]
+    delays = []
+    for row in rows:
+        if len(row["pickups"]) < 3:
+            continue
+        seen_at = row["exit_seen"]
+        if seen_at is None or seen_at > row["pickups"][2]:
+            raise ValueError(f"exit key pickup before visibility at seed {row['seed']}")
+        delays.append(row["pickups"][2] - seen_at)
+    return dict(
+        episodes=len(rows),
+        seen=len(seen),
+        unseen=len(rows) - len(seen),
+        picked=len(delays),
+        seen_without_pickup=len(missed),
+        missed_with_ten_ticks=sum(r["ticks"] - r["exit_seen"] >= 10 for r in missed),
+        median_pickup_delay=median(delays) if delays else None,
+    )
+
+
 def key_routes(row: dict[str, Any], positions: list[Point]) -> list[dict[str, Any]]:
     """Count public cell transitions after each pickup up to the next door decision."""
     if len(positions) != row["ticks"]:
@@ -174,7 +209,12 @@ def run_arm(
     keys: bool = False,
     device: str = "cpu",
     audit_routes: bool = False,
+    audit_exit: bool = False,
 ) -> list[dict[str, Any]]:
+    if audit_exit and level not in HOLDOUTS:
+        raise ValueError("exit audit requires three-key holdout layouts")
+    seen_at: list[int | None] = [None] * count if audit_exit else []
+    distances: list[int | None] = [None] * count if audit_exit else []
     positions: list[list[Point]] = [[] for _ in range(count)] if audit_routes else []
     progress = [Progress() for _ in range(count)]
 
@@ -189,6 +229,11 @@ def run_arm(
             memory.observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], memory.previous)
         if audit_routes:
             positions[i].append(memory.cell)
+        if audit_exit and seen_at[i] is None:
+            distance = exit_distance(x, observation)
+            if distance is not None:
+                seen_at[i] = memory.decisions
+                distances[i] = distance
         if water and x[rp.DIM + 8] and (not memory.water_attempts or (drink_at is not None and round(float(x[2]) * 100) <= drink_at)):
             memory.water_attempts += 1
             slot = 8
@@ -225,6 +270,9 @@ def run_arm(
     if audit_routes:
         for row, path in zip(rows, positions, strict=True):
             row["key_routes"] = key_routes(row, path)
+    if audit_exit:
+        for row, tick, distance in zip(rows, seen_at, distances, strict=True):
+            row.update(exit_seen=tick, exit_distance=distance)
     return rows
 
 
@@ -340,7 +388,10 @@ def compare(
     detour: bool = False,
     keys: bool = False,
     audit_routes: bool = False,
+    audit_exit: bool = False,
 ) -> dict[str, Any]:
+    if audit_exit and not holdout:
+        raise ValueError("exit audit requires --holdout")
     if keys and (detour or refill is not None):
         raise ValueError("key priority cannot be combined with water detours or a free refill")
     if detour and not water:
@@ -362,7 +413,18 @@ def compare(
     levels = {}
     for level in HOLDOUTS if holdout else LEVELS:
         arms = [
-            run_arm(actor, level, count, offset, lanes, 0, water=detour or (keys and water), drink_at=drink_at, audit_routes=audit_routes),
+            run_arm(
+                actor,
+                level,
+                count,
+                offset,
+                lanes,
+                0,
+                water=detour or (keys and water),
+                drink_at=drink_at,
+                audit_routes=audit_routes,
+                audit_exit=audit_exit,
+            ),
             run_arm(
                 actor,
                 level,
@@ -375,6 +437,7 @@ def compare(
                 detour=detour,
                 keys=keys,
                 audit_routes=audit_routes,
+                audit_exit=audit_exit,
             ),
         ]
         subset = []
@@ -410,6 +473,7 @@ def compare(
         baseline=summarize([p["baseline"] for p in pairs]),
         extended=summarize([p["extended"] for p in pairs]),
         pairs=pairs,
+        **({"exit_visibility": {arm: exit_summary([p[arm] for p in pairs]) for arm in ("baseline", "extended")}} if audit_exit else {}),
         **({"routes": route_summary(pairs)} if audit_routes else {}),
         **({"detour_outcomes": detour_summary(pairs)} if detour else {}),
         **({"redirects": redirect_summary(pairs)} if keys else {}),
@@ -432,6 +496,7 @@ def main() -> None:
     timing.add_argument("--pickup-only", action="store_true", help="with --water, collect the flask without drinking")
     parser.add_argument("--keys", action="store_true", help="prioritize adjacent visible keys, keeping any on-path water rule in both arms")
     parser.add_argument("--audit-routes", action="store_true", help="measure crossings and backtracking from each key to the next door")
+    parser.add_argument("--audit-exit", action="store_true", help="with --holdout, split exit key visibility from collection")
     parser.add_argument("--holdout", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("path")
