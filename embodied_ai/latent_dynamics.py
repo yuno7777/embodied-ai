@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter_ns
@@ -499,6 +500,103 @@ def summarize(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     return metrics
 
 
+def search_device(device: str, grouped: bool) -> str:
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError("select auto, cpu or cuda")
+    if device == "auto":
+        return "cuda" if grouped and _torch().cuda.is_available() else "cpu"
+    if device == "cuda":
+        if not grouped:
+            raise ValueError("CUDA planning requires --group-search")
+        if not _torch().cuda.is_available():
+            raise ValueError("CUDA unavailable, use auto or cpu")
+    return device
+
+
+def imagined_steps(actor: Any, model: Any, state: Any, actions: Any, horizon: int, adaptive: bool) -> Iterator[tuple[Any, Any, Any, Any]]:
+    """Keep successor states and predicted controls on the model device."""
+    for step in range(horizon):
+        output = raw(model, state, actions)
+        state, reward, done = decode(output)
+        confidence = crossing_logits(output).softmax(1).amax(1) if adaptive else None
+        yield crossing(state), reward, done, confidence
+        if step + 1 < horizon:
+            actions = _masked(actor["policy"](state[:, :HIDDEN]), state[:, -ACTIONS:]).argmax(1)
+
+
+def host_steps(steps: Iterator[tuple[Any, Any, Any, Any]], packed: bool) -> Iterator[tuple[Any, Any, Any, Any]]:
+    """Transfer GPU predictions in one block. CPU evaluation can stop early."""
+    if not packed:
+        for direction, reward, done, confidence in steps:
+            yield direction.numpy(), reward.numpy(), done.numpy(), confidence.numpy() if confidence is not None else None
+        return
+    torch = _torch()
+    rows = [torch.stack([v.float() for v in step if v is not None], dim=1) for step in steps]
+    for row in torch.stack(rows).cpu().numpy():
+        yield row[:, 0].astype(np.int64), row[:, 1], row[:, 2], row[:, 3] if row.shape[1] == 4 else None
+
+
+def grouped_search(
+    actor: Any,
+    model: Any,
+    x: np.ndarray,
+    hidden: Any,
+    scores: Any,
+    slots: np.ndarray,
+    active: list[int],
+    memories: list[SearchMemory],
+    ready: list[int],
+    horizon: int,
+    min_confidence: float,
+) -> None:
+    """Batch legal first moves and apply confidence cutoffs independently per episode."""
+    torch = _torch()
+    # owners indexes ready, lanes indexes active, and active indexes episode memory.
+    owners, candidates = np.nonzero(x[ready, DIM : DIM + 4])
+    sizes = np.bincount(owners, minlength=len(ready))
+    live = sizes > 0
+    used = np.zeros(len(ready), dtype=int)
+    if len(candidates):
+        lanes = np.asarray(ready)[owners]
+        features = x[lanes]
+        actions = torch.from_numpy(candidates.astype(np.int64)).to(hidden.device)
+        if hidden.is_cuda:
+            ids = torch.from_numpy(lanes).to(hidden.device)
+            sensors = np.concatenate((features[:, :3], features[:, DIM - MOTION : DIM + ACTIONS]), axis=1)
+            state = torch.cat((hidden[0, ids], torch.from_numpy(sensors).to(hidden.device)), dim=1)
+            values = scores[ids, 0, actions].cpu().numpy() * 0.07
+        else:
+            state = torch.from_numpy(
+                np.concatenate((hidden[0].numpy()[lanes], features[:, :3], features[:, DIM - MOTION : DIM + ACTIONS]), axis=1)
+            )
+            values = scores.numpy()[lanes, 0, candidates] * 0.07
+        roots = [memories[active[i]] for i in lanes]
+        locations = np.asarray([m.position for m in roots])
+        weight = np.ones(len(candidates))
+        steps = imagined_steps(actor, model, state, actions, horizon, bool(min_confidence))
+        for direction, rewards, terminal, confidence in host_steps(steps, hidden.is_cuda):
+            if confidence is not None:
+                np.logical_and.at(live, owners, confidence.astype(np.float64) >= min_confidence)
+                if not live.any():
+                    break
+            used += live
+            locations += MOVES[direction]
+            for i, owner in enumerate(owners):
+                if live[owner]:
+                    novelty = 1 / (1 + roots[i].visits[tuple(locations[i])]) if direction[i] != 4 else 0
+                    values[i] += weight[i] * (novelty + 0.1 * float(rewards[i]))
+            weight *= 0.9 * (1 - terminal)
+    start = 0
+    for j, lane in enumerate(ready):
+        memory = memories[active[lane]]
+        memory.depths[int(used[j])] += 1
+        if used[j]:
+            selected = candidates[start + values[start : start + sizes[j]].argmax()]
+            memory.changes += int(selected != slots[lane])
+            slots[lane] = selected
+        start += sizes[j]
+
+
 def batch_rollout(
     actor: Any,
     model: Any,
@@ -512,24 +610,43 @@ def batch_rollout(
     min_confidence: float,
     *,
     trace: bool = False,
+    group_search: bool = False,
+    device: str = "cpu",
 ) -> list[dict[str, Any]]:
     """Keep odometry and search history keyed by episode, independent of simulator lane reuse."""
+    device = search_device(device, group_search)
+    if model is not None:
+        model = model.to(device)
     memories = [SearchMemory() for _ in range(count)]
 
-    def control(index: int, x: np.ndarray, hidden: Any, scores: Any, slot: int, previous: int) -> int:
-        memory = memories[index]
-        features = x[:DIM]
-        if previous >= 0:
-            memory.observe(features, previous)
-        if not memory.eligible(slot, patience):
-            return slot
-        state = np.concatenate((hidden.numpy(), features[:3], features[-MOTION:], x[DIM : DIM + ACTIONS]))
-        selected = choose(actor, model, state, scores, memory.visits, memory.position, horizon, min_confidence, memory.depths)
-        memory.changes += int(selected != slot)
-        return selected
+    def control(active: list[int], x: np.ndarray, hidden: Any, scores: Any, slots: np.ndarray, previous: list[int]) -> None:
+        ready = []
+        for i, index in enumerate(active):
+            memory = memories[index]
+            if previous[i] >= 0:
+                memory.observe(x[i, :DIM], previous[i])
+            if memory.eligible(int(slots[i]), patience):
+                ready.append(i)
+        if ready and group_search and (len(ready) > 1 or device == "cuda"):
+            grouped_search(actor, model, x, hidden, scores, slots, active, memories, ready, horizon, min_confidence)
+            return
+        for i in ready:
+            memory = memories[active[i]]
+            state = np.concatenate((hidden[0, i].numpy(), x[i, :3], x[i, DIM - MOTION : DIM + ACTIONS]))
+            selected = choose(actor, model, state, scores[i], memory.visits, memory.position, horizon, min_confidence, memory.depths)
+            memory.changes += int(selected != slots[i])
+            slots[i] = selected
 
     report = rp.evaluate(
-        actor, level, count, partition, lanes=lanes, offset=offset, trace=trace, controller=control if model is not None else None
+        actor,
+        level,
+        count,
+        partition,
+        lanes=lanes,
+        offset=offset,
+        trace=trace,
+        device=device,
+        batch_controller=control if model is not None else None,
     )
     episodes: list[dict[str, Any]] = report["episodes"]
     for row, memory in zip(episodes, memories, strict=True):
@@ -549,7 +666,10 @@ def compare(
     patience: int = 12,
     min_confidence: float = 0.0,
     lanes: int = 1,
+    group_search: bool = False,
+    device: str = "cpu",
 ) -> dict[str, Any]:
+    device = search_device(device, group_search)
     if not 1 <= lanes <= 256:
         raise ValueError("select 1..256 lanes")
     if partition not in ("validation", "test") or count < 1 or offset < 0 or offset + count > 1000:
@@ -563,7 +683,7 @@ def compare(
     levels = {}
     for level in LEVELS:
         subset = []
-        if lanes == 1:
+        if lanes == 1 and not group_search:
             env = environment(level)
             for seed in range(start, start + count):
                 a = rollout(actor, None, env, seed, horizon, patience)
@@ -571,7 +691,20 @@ def compare(
                 subset.append(dict(level=level, greedy=a, lookahead=b))
         else:
             greedy, planned = [
-                batch_rollout(actor, policy, level, count, partition, offset, lanes, horizon, patience, min_confidence)
+                batch_rollout(
+                    actor,
+                    policy,
+                    level,
+                    count,
+                    partition,
+                    offset,
+                    lanes,
+                    horizon,
+                    patience,
+                    min_confidence,
+                    group_search=group_search,
+                    device=device,
+                )
                 for policy in (None, model)
             ]
             subset = [dict(level=level, greedy=a, lookahead=b) for a, b in zip(greedy, planned, strict=True)]
@@ -612,6 +745,8 @@ def main() -> None:
                 sub.add_argument("--offset", type=int, default=0)
             if name == "compare":
                 sub.add_argument("--lanes", type=int, default=1)
+                sub.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cpu")
+                sub.add_argument("--group-search", action="store_true", help="batch eligible lookahead candidates across lanes")
                 sub.add_argument("--min-confidence", type=float, default=0.0)
                 sub.add_argument("--patience", type=int, default=12)
                 sub.add_argument("--offset", type=int, default=0)
@@ -639,6 +774,9 @@ def main() -> None:
                 )
             else:
                 result = compare(actor, model, **args)
+                result.update(
+                    group_search=args["group_search"], lanes=args["lanes"], device=search_device(args["device"], args["group_search"])
+                )
             result.update(actor_sha256=digest(actor_path), model_sha256=digest(path))
         print(json.dumps(result, indent=2))
     except (RuntimeError, OSError, ValueError) as exc:

@@ -140,6 +140,8 @@ def evaluate(
     offset: int = 0,
     public_override: Callable[[int, np.ndarray, int, Callable[[], str]], int] | None = None,
     controller: Callable[[int, np.ndarray, Any, Any, int, int], int] | None = None,
+    # Update slots in place before individual overrides.
+    batch_controller: Callable[[list[int], np.ndarray, Any, Any, np.ndarray, list[int]], None] | None = None,
 ) -> dict[str, Any]:
     if partition not in ("validation", "test") or not 1 <= count <= 1000 or offset < 0 or count + offset > 1000:
         raise ValueError("select 1..1000 validation or test worlds")
@@ -191,6 +193,8 @@ def evaluate(
                 now = perf_counter_ns()
                 timings["inference"] += now - then
                 then = now
+            if batch_controller is not None:
+                batch_controller(active, x, hidden, scores, slots, previous)
             if controller is not None:
                 for i, episode_id in enumerate(active):
                     slots[i] = controller(episode_id, x[i], hidden[0, i], scores[i], int(slots[i]), previous[i])
@@ -198,7 +202,7 @@ def evaluate(
                 for i, episode_id in enumerate(active):
                     # Resolve public JSON only for lanes that need symbolic IDs.
                     slots[i] = public_override(episode_id, x[i], int(slots[i]), partial(env.public_observation, i))
-            if timings is not None and (controller is not None or public_override is not None):
+            if timings is not None and (controller is not None or batch_controller is not None or public_override is not None):
                 now = perf_counter_ns()
                 timings["planning"] += now - then
                 then = now
