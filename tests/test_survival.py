@@ -312,3 +312,51 @@ def test_detour_outcomes_match_only_shared_milestones():
     assert sv.detour_summary([])["drink_delay"] == dict(count=0, median_ticks=None)
     with pytest.raises(ValueError, match="door history"):
         sv.detour_summary([pair([1, 4], [1, 11], "dead", "dead")])
+
+
+def test_key_routes_exclude_idle_ticks_and_terminal_motion():
+    positions = [(0, 0), (1, 0), (1, 0), (1, 1), (1, 0), (2, 0), (2, 1), (2, 2)]
+    row = dict(ticks=8, pickups=[1, 6], opens=[5])
+    assert sv.key_routes(row, positions) == [
+        dict(pickup=1, opened=5, crossings=2, revisits=1, backtracks=1, elapsed=4),
+        dict(pickup=6, opened=None, crossings=1, revisits=0, backtracks=0, elapsed=None),
+    ]
+    assert sv.key_routes(dict(ticks=8, pickups=[8], opens=[]), positions)[0]["crossings"] == 0
+    with pytest.raises(ValueError, match="positions"):
+        sv.key_routes(row, positions[:-1])
+
+
+def test_route_summary_omits_unmatched_door_times():
+    def arm(opens, path):
+        return dict(key_routes=sv.key_routes(dict(ticks=4, opens=opens, pickups=[1]), path))
+
+    straight = arm([4], [(0, 0), (0, 0), (0, 0), (1, 0)])
+    reverse = arm([4], [(0, 0), (0, 0), (1, 0), (0, 0)])
+    missed = arm([], [(0, 0)] * 4)
+    pairs = [dict(baseline=reverse, extended=straight), dict(baseline=missed, extended=reverse)]
+    result = sv.route_summary(pairs)[0]
+    assert result["matched"] == result["baseline_completed"] == 1
+    assert result["extended_completed"] == 2
+    for key in ("crossings", "revisits", "backtracks"):
+        assert result["delta"][key] == dict(lower=1, higher=0, median=-1)
+    assert sv.route_summary(pairs[1:])[0]["delta"]["elapsed"]["median"] is None
+    assert sv.route_summary([]) == []
+
+
+def test_route_audit_is_passive_across_lane_refills(monkeypatch):
+    model = sv.rp.build()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        model["policy"].bias[5] = 1
+    monkeypatch.setattr(sv, "HOLDOUTS", ("wide",))
+    args = dict(holdout=True, count=3, offset=11, water=True, keys=True)
+    original = sv.compare(model, lanes=2, **args)
+    audit = sv.compare(model, lanes=2, audit_routes=True, **args)
+    assert audit == dict(sv.compare(model, lanes=1, audit_routes=True, **args), lanes=2)
+    assert audit.pop("routes")
+    for pair in audit["pairs"]:
+        for name in ("baseline", "extended"):
+            row = pair[name]
+            assert [r["pickup"] for r in row.pop("key_routes")] == row["pickups"]
+    assert audit == original

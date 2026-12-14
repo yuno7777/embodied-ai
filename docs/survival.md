@@ -222,3 +222,25 @@ Delays start at the first redirected movement. Each pickup or drink contributes 
 | 8896–8999 | Familiar | 253 | 253 | 253 | 246 / 237 | 234 / +3 | 224 / +1 |
 
 All four groups had a median delay of two ticks to pickup and three to drinking. Collection failures were rare. Despite similar pickup times, familiar worlds reached fewer subsequent doors with detours in both seed ranges. The small number of paired larger escapes limits conclusions about speed. Check where the route first diverges after drinking before attributing the losses to travel time alone.
+
+## Routes from key pickup to door opening
+
+```sh
+embodied survival uniform-7.pt --audit-routes --keys --holdout --offset 640 --count 256
+embodied survival uniform-7.pt --audit-routes --keys --water --holdout --offset 640 --count 256
+```
+
+Repeat with training seeds 17 and 27. Drop `--holdout` to include familiar layouts. Across all 9,216 pairs the previous episode metrics were unchanged. The audit stores public positions before each decision, then reports only segment statistics. Each segment starts at the decision after a confirmed key pickup and ends at the next door-opening decision. Waiting adds elapsed time without adding crossings. A revisit returns to any previously seen cell in this segment. A backtrack returns to the cell from two crossings ago. Water pickups are excluded. Without a subsequent opening, the segment ends at the last decision and has null elapsed time. No motion after the terminal action is inferred.
+
+Pool the three actors' `pairs` lists per condition and call `survival.route_summary`. The following counts describe larger layouts only. Each row matches by pickup ordinal. Only pairs that opened the subsequent door in both arms contribute to crossing deltas. Fewer and more refer to key priority relative to its control.
+
+| Water | Pickup | Completed control / priority | Matched | Fewer / more crossings | Fewer / more backtracks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 1 | 1,524 / 1,536 | 1,524 | 101 / 169 | 20 / 11 |
+| Off | 2 | 1,395 / 1,497 | 1,387 | 70 / 150 | 18 / 12 |
+| Off | 3 | 155 / 230 | 144 | 1 / 8 | 0 / 2 |
+| On | 1 | 1,523 / 1,536 | 1,523 | 107 / 160 | 19 / 12 |
+| On | 2 | 1,426 / 1,507 | 1,420 | 71 / 150 | 15 / 15 |
+| On | 3 | 306 / 421 | 286 | 7 / 21 | 3 / 3 |
+
+All six matched median crossing deltas were zero. Without water, only 54 of 603 incomplete priority routes from the third key included a backtrack. With water this was 38 of 584. Incomplete paths may have less opportunity to backtrack. For pairs with a third pickup in both arms, compare `pickups[2]` directly. Priority reached it earlier / later in 152 / 38 of 627 pairs without water and 193 / 50 of 791 with water. Earlier pickups look promising. These paired observations cannot isolate which action caused an escape.

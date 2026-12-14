@@ -110,6 +110,57 @@ def adjacent_item(x: Any, slot: int, observation: Callable[[], str], matches: Ca
     return slot
 
 
+def key_routes(row: dict[str, Any], positions: list[Point]) -> list[dict[str, Any]]:
+    """Count public cell transitions after each pickup up to the next door decision."""
+    if len(positions) != row["ticks"]:
+        raise ValueError("missing decision positions")
+    routes = []
+    for pickup in row["pickups"]:
+        opened = next((tick for tick in row["opens"] if tick > pickup), None)
+        # Events are one-based. positions[pickup] is the first decision after pickup.
+        path = positions[pickup:opened]
+        cells = [point for i, point in enumerate(path) if not i or point != path[i - 1]]
+        routes.append(
+            dict(
+                pickup=pickup,
+                opened=opened,
+                crossings=max(0, len(cells) - 1),
+                revisits=len(cells) - len(set(cells)),
+                backtracks=sum(a == b for a, b in zip(cells, cells[2:], strict=False)),
+                elapsed=opened - pickup if opened is not None else None,
+            )
+        )
+    return routes
+
+
+def route_summary(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compare route lengths only for pairs completing the same pickup ordinal."""
+    result = []
+    arms = [(p["baseline"]["key_routes"], p["extended"]["key_routes"]) for p in pairs]
+    for index in range(max((max(len(a), len(b)) for a, b in arms), default=0)):
+
+        def complete(routes: list[dict[str, Any]], index: int = index) -> bool:
+            return len(routes) > index and routes[index]["opened"] is not None
+
+        matched = [(a[index], b[index]) for a, b in arms if complete(a) and complete(b)]
+        deltas = {}
+        for field_name in ("crossings", "revisits", "backtracks", "elapsed"):
+            values = [b[field_name] - a[field_name] for a, b in matched]
+            deltas[field_name] = dict(
+                lower=sum(v < 0 for v in values), higher=sum(v > 0 for v in values), median=median(values) if values else None
+            )
+        result.append(
+            dict(
+                pickup=index + 1,
+                baseline_completed=sum(complete(a) for a, _ in arms),
+                extended_completed=sum(complete(b) for _, b in arms),
+                matched=len(matched),
+                delta=deltas,
+            )
+        )
+    return result
+
+
 def run_arm(
     actor: Any,
     level: str,
@@ -122,7 +173,9 @@ def run_arm(
     detour: bool = False,
     keys: bool = False,
     device: str = "cpu",
+    audit_routes: bool = False,
 ) -> list[dict[str, Any]]:
+    positions: list[list[Point]] = [[] for _ in range(count)] if audit_routes else []
     progress = [Progress() for _ in range(count)]
 
     redirect = toward_key if keys else toward_water if detour else None
@@ -134,6 +187,8 @@ def run_arm(
         memory.decisions += 1
         if memory.previous >= 0:
             memory.observe(x[rp.DIM - len(MOTION_FEATURES) : rp.DIM], memory.previous)
+        if audit_routes:
+            positions[i].append(memory.cell)
         if water and x[rp.DIM + 8] and (not memory.water_attempts or (drink_at is not None and round(float(x[2]) * 100) <= drink_at)):
             memory.water_attempts += 1
             slot = 8
@@ -167,6 +222,9 @@ def run_arm(
             row["water_pickups"] = [i for i in row["pickups"] if i in row["water_ticks"]]
             row["pickups"] = [i for i in row["pickups"] if i not in row["water_ticks"]]
         row.update(visited_cells=len(memory.seen), contacts=memory.contacts, loops=memory.loops, longest_idle=memory.longest_idle)
+    if audit_routes:
+        for row, path in zip(rows, positions, strict=True):
+            row["key_routes"] = key_routes(row, path)
     return rows
 
 
@@ -281,6 +339,7 @@ def compare(
     pickup_only: bool = False,
     detour: bool = False,
     keys: bool = False,
+    audit_routes: bool = False,
 ) -> dict[str, Any]:
     if keys and (detour or refill is not None):
         raise ValueError("key priority cannot be combined with water detours or a free refill")
@@ -303,8 +362,20 @@ def compare(
     levels = {}
     for level in HOLDOUTS if holdout else LEVELS:
         arms = [
-            run_arm(actor, level, count, offset, lanes, 0, water=detour or (keys and water), drink_at=drink_at),
-            run_arm(actor, level, count, offset, lanes, refill or 0, water=water, drink_at=drink_at, detour=detour, keys=keys),
+            run_arm(actor, level, count, offset, lanes, 0, water=detour or (keys and water), drink_at=drink_at, audit_routes=audit_routes),
+            run_arm(
+                actor,
+                level,
+                count,
+                offset,
+                lanes,
+                refill or 0,
+                water=water,
+                drink_at=drink_at,
+                detour=detour,
+                keys=keys,
+                audit_routes=audit_routes,
+            ),
         ]
         subset = []
         for baseline, extended in zip(*arms, strict=True):
@@ -339,6 +410,7 @@ def compare(
         baseline=summarize([p["baseline"] for p in pairs]),
         extended=summarize([p["extended"] for p in pairs]),
         pairs=pairs,
+        **({"routes": route_summary(pairs)} if audit_routes else {}),
         **({"detour_outcomes": detour_summary(pairs)} if detour else {}),
         **({"redirects": redirect_summary(pairs)} if keys else {}),
     )
@@ -359,6 +431,7 @@ def main() -> None:
     timing.add_argument("--drink-at", type=int, help="with --water, drink at or below this hydration (0..80)")
     timing.add_argument("--pickup-only", action="store_true", help="with --water, collect the flask without drinking")
     parser.add_argument("--keys", action="store_true", help="prioritize adjacent visible keys, keeping any on-path water rule in both arms")
+    parser.add_argument("--audit-routes", action="store_true", help="measure crossings and backtracking from each key to the next door")
     parser.add_argument("--holdout", action="store_true")
     args = vars(parser.parse_args())
     path = args.pop("path")
