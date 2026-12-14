@@ -360,3 +360,45 @@ def test_route_audit_is_passive_across_lane_refills(monkeypatch):
             row = pair[name]
             assert [r["pickup"] for r in row.pop("key_routes")] == row["pickups"]
     assert audit == original
+
+
+def test_exit_visibility_requires_public_item_id():
+    x = np.zeros(sv.rp.WIDTH)
+    assert sv.exit_distance(x, lambda: pytest.fail("empty grid")) is None
+    x[10 + 3 * 49 + 24] = 1
+    observation = '{"visible_cells":[{"relative_position":{"x":0,"y":0},"entities":[{"type":"item","id":"exit_key"}]}]}'
+    assert sv.exit_distance(x, lambda: observation) == 0
+    assert sv.exit_distance(x, lambda: observation.replace("exit_key", "service_key")) is None
+    assert sv.exit_distance(x, lambda: observation.replace('"x":0', '"x":-2')) == 2
+
+
+def test_exit_summary_distinguishes_unseen_missed_and_collected():
+    rows = [dict(exit_seen=t, ticks=20, pickups=[]) for t in (None, 10, 11)]
+    rows.append(dict(seed=3, exit_seen=12, ticks=20, pickups=[3, 7, 15]))
+    assert sv.exit_summary(rows) == dict(
+        episodes=4, seen=3, unseen=1, picked=1, seen_without_pickup=2, missed_with_ten_ticks=1, median_pickup_delay=3
+    )
+    assert sv.exit_summary(rows[:-1])["median_pickup_delay"] is None
+    for tick in (None, 16):
+        with pytest.raises(ValueError, match="before visibility"):
+            sv.exit_summary([dict(rows[-1], exit_seen=tick)])
+    with pytest.raises(ValueError, match="holdout"):
+        sv.compare(None, audit_exit=True)
+    with pytest.raises(ValueError, match="holdout"):
+        sv.run_arm(None, "service", 1, 0, 1, 0, audit_exit=True)
+
+
+def test_exit_visibility_resets_and_preserves_paired_outcomes(monkeypatch):
+    torch.manual_seed(35)
+    actor = sv.rp.build()
+    monkeypatch.setattr(sv, "HOLDOUTS", ("wide",))
+    settings = dict(count=4, offset=320, holdout=True, keys=True, water=True)
+    original = sv.compare(actor, lanes=2, **settings)
+    audit = sv.compare(actor, lanes=2, audit_exit=True, **settings)
+    assert audit == dict(sv.compare(actor, lanes=1, audit_exit=True, **settings), lanes=2)
+    assert audit.pop("exit_visibility")["baseline"]["episodes"] == 4
+    for p in audit["pairs"]:
+        for arm in ("baseline", "extended"):
+            p[arm].pop("exit_distance")
+            p[arm].pop("exit_seen")
+    assert audit == original
