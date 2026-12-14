@@ -190,3 +190,18 @@ On validation seeds 8448–8575, the greedy actor escaped 483 of 512 worlds. The
 The second and fourth triggers rescued the same world. Two of the eighth trigger's three rescues came from the same seed across different layouts. This small difference does not justify changing when the live policy searches.
 
 All 2,048 episode records matched four independent replay runs, including every candidate outcome and completion tick. In a separate timing check, load the pair once and call `search_replay.compare` with `count=8, offset=448`. Compare four singleton trigger lists with one combined list. After a combined warmup, alternate order for four pairs with one CPU Torch thread, excluding checkpoint loading. Median elapsed time fell from 3.44 s to 1.21 s (2.85×) on this host. The combined run was faster in all four pairs.
+
+## Grouping simultaneous search decisions
+
+```sh
+embodied dynamics compare actor.pt model.pt --count 64 --offset 448 --lanes 32 --patience 4 --min-confidence 0.8 --group-search --device auto
+embodied benchmark-recurrent actor.pt --search-model model.pt --count 32 --lanes 16 --repeats 5 --device auto
+```
+
+Use the original seed 7 GRU and its one-step seed 7 dynamics checkpoint. Grouping batches legal movement candidates across episodes ready to search on the same tick. The lowest confidence among an episode's candidates controls only that episode's scoring depth. Zero reliable steps preserve the GRU action. Visit counts and positions follow episodes across lane refills. CPU search can stop once all groups are uncertain and uses per-lane search when only one episode is ready.
+
+CPU remains the default. With grouping enabled, auto selects CUDA if available and CPU otherwise. Explicit CUDA requires grouping and an available device. The GRU and dynamics network run on the selected device. On CUDA the model computes the bounded horizon before moving packed directions, rewards, termination probabilities and optional confidence to the CPU. Scoring ignores steps past each cutoff. The simulator, map and novelty scoring stay on the CPU. At most four roots per lane and eight steps contribute predictions. Hardware transfers and unused steps can outweigh batching gains.
+
+The benchmark compares per-lane CPU planning against grouped planning at the same lane count, horizon four, patience four and confidence 0.8. It checks traces, depth histograms, outcomes and intervention counts at warmup and on every alternating repeat. Use `--min-speedup` only on a calibrated host. With 128 validation worlds starting at seed 8000, both arms took 11,424 actions, searched 1,013 times and escaped 118 times. Median throughput on Linux x86-64, Python 3.12.16 and Torch 2.9.1 CPU with one thread rose from 13,043 to 14,939 ticks/s (1.15×). Auto selected CPU. CUDA parity and speed remain unverified.
+
+For a wider check, call `batch_rollout` on each familiar layout with 64 validation seeds starting at offset 448, 32 lanes, horizon four, `device="auto"` and `trace=True`. Toggle `group_search` for each patience and confidence pair (4, 0), (4, 0.8), (12, 0.8). All 768 episode records matched across 70,052 decisions and 5,838 searches. Different matrix sizes or hardware can change borderline decisions. Keep grouping optional and repeat the trace check on each deployment host.

@@ -149,6 +149,8 @@ def test_batched_search_preserves_traces_across_lane_reuse(confidence):
     env = ld.environment("cycling")
     expected = [ld.rollout(actor, model, env, seed, 2, 8, confidence, trace=True) for seed in range(8031, 8034)]
     actual = ld.batch_rollout(actor, model, "cycling", 3, "validation", 31, 2, 2, 8, confidence, trace=True)
+    grouped = ld.batch_rollout(actor, model, "cycling", 3, "validation", 31, 2, 2, 8, confidence, trace=True, group_search=True)
+    assert grouped == expected
     assert actual == expected
     assert all(row["searches"] > 0 for row in actual)
     assert all(len(row["trace"]) == row["ticks"] for row in actual)
@@ -306,3 +308,72 @@ def test_search_sweep_reuses_only_greedy_prefixes(monkeypatch):
     for invalid in ([], [0], [1, 1], [-1, 2]):
         with pytest.raises(ValueError, match="trigger"):
             compare(invalid)
+
+
+def test_grouped_search_stops_only_the_uncertain_lane_and_handles_empty_roots():
+    actor = ld.rp.build().eval()
+    x = np.zeros((3, ld.rp.WIDTH), dtype=np.float32)
+    x[0, ld.DIM : ld.DIM + 2] = 1
+    x[1, ld.DIM + 3] = 1
+    hidden = torch.zeros((1, 3, ld.HIDDEN))
+    scores = torch.zeros((3, 1, ld.ACTIONS))
+    scores[:, :, 5] = 1
+    slots = np.array([5, 5, 5])
+    memories = [ld.SearchMemory() for _ in range(4)]
+    calls = []
+
+    def dynamics(inputs):
+        calls.append(len(inputs))
+        output = torch.zeros(len(inputs), ld.STATE + 23)
+        output[:, ld.STATE] = 12
+        output[0, ld.STATE] = 0
+        return output
+
+    with torch.inference_mode():
+        ld.grouped_search(actor, dynamics, x, hidden, scores, slots, [3, 0, 2], memories, [0, 1, 2], 3, 0.8)
+    assert slots.tolist() == [5, 3, 5]
+    assert [m.depths for m in memories] == [{3: 1}, {}, {0: 1}, {0: 1}]
+    assert [m.changes for m in memories] == [1, 0, 0, 0]
+    assert len(calls) == 3 and calls[0] == 3
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_packed_predictions_match_streaming_decode(adaptive):
+    torch.manual_seed(117)
+    actor, model = ld.rp.build().eval(), ld.build().eval()
+    state = torch.randn(7, ld.STATE)
+    actions = torch.arange(7) % 4
+    with torch.inference_mode():
+        results = [list(ld.host_steps(ld.imagined_steps(actor, model, state, actions, 4, adaptive), packed)) for packed in (False, True)]
+        assert len(results[0]) == 4
+        for direct, packed in zip(*results, strict=True):
+            for a, b in zip(direct, packed, strict=True):
+                np.testing.assert_array_equal(a, b)
+            assert (packed[3] is not None) == adaptive
+
+
+def test_grouped_search_auto_fallback(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert ld.search_device("auto", True) == "cpu"
+    with pytest.raises(ValueError, match="unavailable"):
+        ld.compare(None, None, device="cuda", group_search=True)
+    with pytest.raises(ValueError, match="group-search"):
+        ld.compare(None, None, device="cuda")
+    with pytest.raises(ValueError, match="select"):
+        ld.compare(None, None, device="invalid")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_grouped_cuda_rollout_matches_cpu_with_lane_refill():
+    actor, model = ld.rp.build().eval(), ld.build().eval()
+    with torch.no_grad():
+        for param in [*actor.parameters(), *model.parameters()]:
+            param.zero_()
+        actor["policy"].bias[5] = 1
+        model[-1].bias[ld.STATE] = 12
+    options = dict(trace=True, group_search=True)
+    args = (actor, model, "cycling", 3, "validation", 31, 2, 2, 4, 0.8)
+    reference = ld.batch_rollout(*args, device="cpu", **options)
+    assert any(r["depths"].get(2) for r in reference)
+    assert ld.batch_rollout(*args, device="auto", **options) == reference
+    assert next(model.parameters()).is_cuda

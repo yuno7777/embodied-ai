@@ -296,3 +296,30 @@ def test_survival_benchmark_rejects_trace_only_regressions(monkeypatch, changed_
     with pytest.raises(ValueError, match=r"differ|changed"):
         bench.benchmark(None, 2, 2, 1, "cpu", survival="detour")
     assert all(c["water"] and c["detour"] and not c["keys"] for c in calls)
+
+
+def test_search_benchmark_checks_actions_at_equal_lane_counts(tmp_path, monkeypatch):
+    from embodied_ai import benchmark_recurrent as bench
+    from embodied_ai import latent_dynamics as ld
+
+    path = tmp_path / "actor.pt"
+    world = tmp_path / "model.pt"
+    torch.save(dict(format=rp.FORMAT, model=rp.build().state_dict()), path)
+    torch.save(dict(format=ld.FORMAT, actor_sha256=ld.digest(path), model=ld.build().state_dict()), world)
+    monkeypatch.setattr(rp, "LEVELS", ("cycling",))
+    calls = []
+
+    def fake(*args, trace, group_search, device):
+        assert trace and args[6] == 2 and device == "cpu"
+        calls.append(group_search)
+        return [dict(outcome="escaped", ticks=1, trace=[int(group_search and len(calls) > 6)], searches=1)] * 2
+
+    monkeypatch.setattr(ld, "batch_rollout", fake)
+    result = bench.benchmark(path, 2, 2, 2, "cpu", search_model=world)
+    assert calls == [False, True, False, True, True, False]
+    assert result["search"]["searches"] == 2
+    assert set(result["seconds"]) == {"per_lane", "grouped"}
+    with pytest.raises(ValueError, match="differs"):
+        bench.benchmark(path, 2, 2, 1, "cpu", search_model=world)
+    with pytest.raises(ValueError, match="search or survival"):
+        bench.benchmark(path, 2, 2, 1, "cpu", search_model=world, survival="water")
